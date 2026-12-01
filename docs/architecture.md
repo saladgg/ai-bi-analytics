@@ -13,12 +13,14 @@ POST /api/query
   ├─ verify_api_key        api/deps.py         401 on a missing/unknown key
   ├─ rate_limited_client   api/deps.py         429 when the client's window is full
   ├─ get_db                api/deps.py         one session per request
+  ├─ audited(...)          services/audit.py   one audit row per request, however it ends
   └─ QueryPipeline.run     services/pipeline.py
        ├─ query.scope         SchemaProvider       in-process, TTL'd (SCHEMA_CACHE_TTL_SECONDS)
-       ├─ query.cache_lookup  ResultCache          Redis; fails open
+       ├─ query.cache_lookup  ResultCache          Redis; fails open; hits skip the budget
+       ├─ budget check        SpendBudget          daily token caps (before the first LLM call)
        ├─ query.generate_sql  LLMClient            structured output: sql, tables_used, assumptions
        ├─ query.validate      SQLGuard             AST guard; returns the SQL that will run
-       ├─ query.execute       QueryExecutor        READ ONLY transaction, row cap
+       ├─ query.execute       QueryExecutor        READ ONLY transaction, EXPLAIN cost gate, page-size cap
        │    └─ rejected by the guard or failed in the database:
        │       back to generate_sql with the error (SELF_CORRECTION_ATTEMPTS)
        └─ query.explain       LLMClient            skipped when the request sets explain=false
@@ -74,6 +76,26 @@ class AcmeProvider:
     def complete(self, *, system, prompt, model, max_tokens, response_format=None) -> Completion: ...
     def close(self) -> None: ...
 ```
+
+`POST /api/query/next` takes a `next_cursor` instead: `QueryPipeline.page`
+verifies it (signature, expiry, client, scope fingerprint), re-checks the
+SQL it carries with the guard, and runs the next page as
+`SELECT * FROM (<canonical SQL>) AS aibi_page LIMIT n+1 OFFSET m`. There
+is no LLM call and no cache. Pages are consistent only when the query
+orders its rows, as most paged questions (top-N, lists) do.
+
+## Controls
+
+| Control | Where | Fails |
+|---|---|---|
+| Audit log | `services/audit.py`; separate engine, INSERT-only role | open: a failed write is logged and counted (`aibi.audit.failures`), and the request still succeeds |
+| Token budgets | `services/budget.py`; Redis counters per UTC day | closed when Redis is down, unless `RATE_LIMIT_FAIL_OPEN=true`; recording never fails a request |
+| Cost gate | `services/query_executor.py`; `EXPLAIN (FORMAT JSON)` in the READ ONLY transaction | closed: `422 query_too_expensive`, fed back to self-correction |
+| Cursors | `services/cursors.py`; HMAC-SHA256 | closed: `422 invalid_cursor` |
+
+A request's tokens are recorded even when it fails (they are spent), from
+the `RunRecord` the pipeline fills in as it goes. The audit row is
+written from the same record.
 
 ## What the model sees
 

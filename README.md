@@ -103,6 +103,12 @@ The schema the model sees carries more than column names: table and column comme
 
 When the guard rejects the generated SQL, or the database fails it with an error in the query itself (an unknown column, a type mismatch), the query and the error go back to the model for one more try (`SELF_CORRECTION_ATTEMPTS`). Timeouts, outages and the database's read-only refusals are never retried.
 
+### Controls: audit log, budgets, pagination, cost gate
+- **Query audit log.** Every query that reaches the pipeline gets a row in `audit.query_log`, answered, cached or failed. The row records who asked, a hash of the question, the SQL that ran, the outcome code, rows, attempts, latency and tokens. It is written through a separate connection (`AUDIT_DATABASE_URL`) as a role that may only `INSERT`: the query role can't see the log, and the audit role can't read or change it. [`example/audit_role.sql`](example/audit_role.sql) creates both, and compose runs it on first start.
+- **Daily token budgets.** `CLIENT_DAILY_TOKEN_BUDGET` (with per-client overrides) and `GLOBAL_DAILY_TOKEN_BUDGET` cap LLM tokens per UTC day across all replicas (counters in Redis). Over budget the API returns `429 budget_exceeded` with `Retry-After` until midnight UTC. Cache hits and result pages cost nothing and are still served.
+- **Pagination.** `limit` sets the page size. A response with more rows carries a `next_cursor`; `POST /api/query/next` returns the following page without another LLM call. Cursors are signed (`CURSOR_SECRET`), expire, are bound to the client they were issued to, and are refused once the schema changes.
+- **Cost gate.** With `MAX_QUERY_COST` or `MAX_QUERY_ROWS_ESTIMATE` set, the planner's estimate (`EXPLAIN`) is checked before a query runs, and an expensive query is refused (`422 query_too_expensive`) without touching data. The message names the estimate, so self-correction can try a narrower query. `statement_timeout` remains the backstop.
+
 ### Evaluation harness
 [`evals/`](evals/README.md) runs golden questions through the real pipeline against a seeded shop database and scores the returned rows, not the SQL text. CI runs it on every PR with recorded model answers (deterministic, must score 100%); a nightly workflow runs it against the real model. `--self-correction-attempts 0` and `--no-semantic-context` measure what those features are worth.
 
@@ -192,7 +198,10 @@ ai-bi-analytics/
 │   │   ├── semantic_context.py   # Glossary + example queries file
 │   │   ├── sql_validator.py      # AST SQL guard (sqlglot)
 │   │   ├── query_executor.py     # READ ONLY transaction, always rolled back
-│   │   └── cache.py              # Redis response cache
+│   │   ├── cache.py              # Redis response cache
+│   │   ├── audit.py              # Query audit log (INSERT-only role)
+│   │   ├── budget.py             # Daily token budgets
+│   │   └── cursors.py            # Signed pagination cursors
 │   ├── resources.py              # Engine, Redis and LLM clients, built in lifespan
 │   └── main.py                   # FastAPI app factory
 │
@@ -200,6 +209,7 @@ ai-bi-analytics/
 ├── frontend/                     # Streamlit demo UI
 ├── example/
 │   ├── readonly_role.sql         # Least-privilege role the API connects as
+│   ├── audit_role.sql            # Audit schema + INSERT-only writer role
 │   ├── initdb/                   # Compose Postgres first-start hook
 │   ├── db_user_setup.py          # Owner + read-only roles on host Postgres
 │   └── gen_test_table_data.py    # Seed sample data (owner role)
@@ -320,6 +330,11 @@ Settings load from the environment (or `.env`) via [`core/config.py`](ai_bi_anal
 | `SCHEMA_SAMPLE_VALUES` | `10` | Text columns with at most this many distinct values have them listed in the prompt; `0` disables. The values go to the LLM provider |
 | `SEMANTIC_CONTEXT_FILE` | — | TOML glossary and example queries for the SQL prompt (format: [`evals/context.toml`](evals/context.toml)) |
 | `SELF_CORRECTION_ATTEMPTS` | `1` | Retries after the guard or the database rejects generated SQL, with the error fed back; `0` disables |
+| `MAX_QUERY_COST` / `MAX_QUERY_ROWS_ESTIMATE` | `0` / `0` | EXPLAIN cost gate (Postgres): refuse queries whose planner estimate is over these; `0` disables a cap |
+| `CURSOR_SECRET` / `CURSOR_TTL_SECONDS` | random per process / `900` | Signs pagination cursors. Set it (32+ chars, the same on every replica) or cursors only work on the replica that issued them |
+| `CLIENT_DAILY_TOKEN_BUDGET` / `CLIENT_TOKEN_BUDGETS` | `0` / empty | LLM tokens per client per UTC day (`0` = unlimited); overrides as `client_id:tokens,...` |
+| `GLOBAL_DAILY_TOKEN_BUDGET` | `0` | LLM tokens per UTC day across all clients (`0` = unlimited) |
+| `AUDIT_DATABASE_URL` / `AUDIT_SCHEMA` | — / `audit` | INSERT-only connection for the query audit log (see [`example/audit_role.sql`](example/audit_role.sql)); unset disables it |
 | `RATE_LIMIT_REQUESTS` | `5` | Requests per client per window |
 | `RATE_LIMIT_WINDOW_SECONDS` | `60` | Sliding-window length |
 | `RATE_LIMIT_FAIL_OPEN` | `false` | With Redis unreachable: `false` → 503, `true` → serve unthrottled |
@@ -365,11 +380,12 @@ x-api-key: <your key>
 
 {
   "question": "What are the top 3 products by revenue?",
-  "explain": true
+  "explain": true,
+  "limit": 100
 }
 ```
 
-`explain` is optional (default `true`); `false` skips the explanation's LLM call and returns `"explanation": null`.
+`explain` is optional (default `true`); `false` skips the explanation's LLM call and returns `"explanation": null`. `limit` is the page size (default and maximum `MAX_RESULT_ROWS`).
 
 Response:
 
@@ -384,13 +400,26 @@ Response:
   "row_count": 3,
   "truncated": false,
   "explanation": "The top three products by revenue are Product A, Product B, and Product C based on the total sales recorded in the database.",
-  "assumptions": ["\"Top\" means highest total revenue across all time."]
+  "assumptions": ["\"Top\" means highest total revenue across all time."],
+  "next_cursor": null
 }
 ```
 
+When more rows exist than the page holds, `truncated` is `true` and `next_cursor` is set. Fetch the next page with it; no LLM call is made, and the rate limit applies:
+
+```http
+POST /api/query/next
+Content-Type: application/json
+x-api-key: <your key>
+
+{"cursor": "<next_cursor>"}
+```
+
+The page response has the same shape, with its own `next_cursor` (`null` on the last page). Cursors expire after `CURSOR_TTL_SECONDS` and only work for the client they were issued to.
+
 `sql` is the guard's canonical form of the generated query, which is exactly what was executed. `assumptions` lists how the model read anything ambiguous in the question (empty when nothing was). Results are capped at `MAX_RESULT_ROWS`: a query without a smaller `LIMIT` gets `LIMIT MAX_RESULT_ROWS + 1`, and `truncated: true` means more rows existed than were returned.
 
-Errors return `{"detail", "code", "request_id"}`: `422` for a rejected or failed query or an invalid question, `502` if the LLM is unavailable, `503` if Postgres or Redis is unavailable, and `504` if a query timed out. Every response carries an `X-Request-ID` header (one you send is reused if it's safe), and the same id appears in the server logs.
+Errors return `{"detail", "code", "request_id"}`: `422` for a rejected, failed or too expensive query, an invalid question or an invalid cursor, `429` when the rate limit or a daily token budget (`budget_exceeded`, with `Retry-After`) is reached, `502` if the LLM is unavailable, `503` if Postgres or Redis is unavailable, and `504` if a query timed out. Every response carries an `X-Request-ID` header (one you send is reused if it's safe), and the same id appears in the server logs.
 
 Every `/api/query` response carries `X-RateLimit-Limit` and `X-RateLimit-Remaining`. Over the limit, the API returns **429** with `Retry-After`.
 
@@ -481,7 +510,9 @@ Planned work lives in [`docs/todos/`](docs/todos/README.md) as audit findings pa
 
 - **Phase 4a:** an evaluation harness (CI on recorded answers, nightly on the real model), self-correction, and semantic context.
 
-Next: Phase 4b (query audit log, spend budgets, pagination, cost gate), then Phase 5 (API hygiene, per-client scoping).
+- **Phase 4b:** a query audit log written by an INSERT-only role, daily token budgets, cursor pagination, and an EXPLAIN cost gate.
+
+Next: Phase 5 (API hygiene, per-client scoping).
 
 ---
 

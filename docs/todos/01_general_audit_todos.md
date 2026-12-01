@@ -19,12 +19,17 @@ unless a dependency is noted.
 > - FEAT-3: comments, foreign keys and low-cardinality values in the
 >   schema text, plus an optional glossary and examples file.
 >
-> Decisions: the audit log (FEAT-1) goes in a separate `audit` schema
-> written by an INSERT-only role.
+> Phase 4b (controls) is on `feat/phase4b-controls`, stacked on 4a:
+> - FEAT-1: a query audit log in its own schema, written by an INSERT-only
+>   role;
+> - FEAT-9: per-client and global daily token budgets;
+> - FEAT-4: signed cursor pagination with no LLM call per page;
+> - FEAT-5: an EXPLAIN cost gate.
 >
 > **Open decisions:** the broken v1.0.0 release assets (PKG-1) and
 > bumping uv in both repos (OPS-4).
-> **Next:** Phase 4b: FEAT-1, FEAT-9, FEAT-4, FEAT-5.
+> **Next:** Phase 5: FEAT-6 (API hygiene) and FEAT-7 (per-client
+> scoping).
 
 ---
 
@@ -448,12 +453,64 @@ Postgres 18, at 100% line and branch coverage.
     documented as such, and on by default because filters on exact values
     are the most common miss. Redact or set `SCHEMA_SAMPLE_VALUES=0` for
     sensitive columns.
-- [ ] **FEAT-1 — Query audit log** (separate writable store; the app's
-  query role stays read-only).
-- [ ] **FEAT-9 — Spend controls:** per-client token/cost budgets from
-  `usage`, and a global circuit breaker.
-- [ ] **FEAT-4 — Pagination** (`limit`/`cursor`) on top of SEC-5.
-- [ ] **FEAT-5 — `EXPLAIN` cost gate.**
+- [x] **FEAT-1 — Query audit log.** — *feat(controls): …*
+  - [x] **Contents:** one row per `/api/query` and `/api/query/next`
+    request that reached the pipeline, including failures (the outcome
+    is the client-visible error code) and cache hits. Each row records:
+    - endpoint, source (`llm`, `cache` or `page`) and outcome;
+    - who asked, and a hash and length of the question (the text only
+      with `LOG_QUESTIONS`);
+    - the SQL that ran, attempts, rows and truncation;
+    - latency, tokens and the SQL model.
+  - [x] **Storage:** `example/audit_role.sql` (idempotent) creates
+    `audit.query_log` and an INSERT-only role. The table uses
+    `GENERATED ALWAYS` identity, and inserts skip `RETURNING`, so no
+    SELECT or sequence privilege is needed. The query role is explicitly
+    refused the schema. Compose runs the script on first start, and CI runs
+    it and proves the role can do nothing but INSERT.
+  - [x] **Failure mode:** a failed write is logged and counted
+    (`aibi.audit.failures`) but doesn't fail the request. Outside
+    development, a missing `AUDIT_DATABASE_URL` is warned about at
+    startup.
+  - [x] *Deviation:* requests refused before the pipeline (401, 429 from
+    the rate limiter) aren't audited; they're in the access log.
+- [x] **FEAT-9 — Spend controls.** — *feat(controls): …*
+  - [x] **Budgets:** `CLIENT_DAILY_TOKEN_BUDGET` (+
+    `CLIENT_TOKEN_BUDGETS` overrides) and `GLOBAL_DAILY_TOKEN_BUDGET`
+    (the circuit breaker). They are Redis counters per UTC day with a
+    two-day expiry, shared by all replicas.
+  - [x] **When checked:** before the first LLM call (including explaining
+    a cached answer). Cache hits and pages are free. Over budget returns
+    `429 budget_exceeded` with `Retry-After` to midnight UTC.
+  - [x] **Recording:** tokens are recorded even for failed requests.
+    Recording never fails a request. The check follows
+    `RATE_LIMIT_FAIL_OPEN` when Redis is down.
+  - [x] *Deviation:* budgets are in tokens, not currency (prices vary by
+    model and change).
+- [x] **FEAT-4 — Pagination.** — *feat(controls): …*
+  - [x] **API:** `limit` (page size, at most `MAX_RESULT_ROWS`) on the
+    request, `next_cursor` on the response, and `POST /api/query/next`
+    with the cursor.
+  - [x] **Cursor:** an HMAC-signed token (`CURSOR_SECRET`, 32+ chars)
+    carrying the guard's uncapped canonical SQL, offset, page size, client
+    and scope fingerprint. It expires after `CURSOR_TTL_SECONDS`.
+    Tampered, foreign, expired or stale (schema changed) cursors get
+    `422 invalid_cursor`.
+  - [x] **Pages:** each page re-checks the SQL with the guard and runs it
+    wrapped (`LIMIT n+1 OFFSET m`, built from the AST), with no LLM call.
+    A query's own ORDER BY and LIMIT still apply.
+  - [x] **Caching:** cached answers store the uncapped SQL, and each
+    client gets a fresh cursor on a hit.
+- [x] **FEAT-5 — `EXPLAIN` cost gate.** — *feat(controls): …*
+  - [x] `MAX_QUERY_COST` / `MAX_QUERY_ROWS_ESTIMATE` (0 disables). On
+    Postgres, `EXPLAIN (FORMAT JSON)` runs inside the READ ONLY
+    transaction before the query. Over a cap returns
+    `422 query_too_expensive`, naming the estimate, and that is fed back to
+    self-correction.
+  - [x] `aibi.query.cost_rejections` metric. Proven on Postgres with real
+    plans.
+  - [x] *Deviation:* off by default; costs are specific to each database,
+    so the right caps come from calibrating against its own queries.
 
 ## Phase 5 — Platform hygiene and multi-client 🟢
 

@@ -1,6 +1,151 @@
 # CHANGELOG
 
 
+## v1.4.0 (2026-12-01)
+
+### Features
+
+- Evaluation harness, controls, API hygiene and per-client scoping (audit phases 4–5)
+  ([#15](https://github.com/saladgg/ai-bi-analytics/pull/15),
+  [`ab4f9c3`](https://github.com/saladgg/ai-bi-analytics/commit/ab4f9c3adb6ba5828201ace44729c959dabb9a8d))
+
+* feat(llm): self-correction and semantic context for SQL generation
+
+Audit FEAT-2 and FEAT-3.
+
+- Self-correction: when the guard rejects generated SQL, or the database fails it with an error in
+  the query (unknown column, type mismatch), the query and the error go back to the model for
+  another try (SELF_CORRECTION_ATTEMPTS, default 1). Timeouts, outages and read-only refusals are
+  never retried. The database's own message reaches the model, bounded, but never the client. Adds
+  the aibi.query.corrections{outcome} metric and `attempts` in the query log. - Schema text: each
+  table line is followed by notes: - table and column comments; - foreign keys between in-scope
+  tables; - the distinct values of text columns with at most SCHEMA_SAMPLE_VALUES of them (default
+  10). Values are sampled on a short-lived read-only connection when the scope is rebuilt;
+  unreadable columns are skipped, and redacted columns contribute nothing. - SEMANTIC_CONTEXT_FILE:
+  a TOML glossary and example queries. Each example must pass the guard, and a bad file fails
+  startup. - Comments, keys, values and the context file are all in the response cache key. -
+  ResultCache.get no longer touches Redis when caching is disabled. - Tests share one set of
+  in-memory OpenTelemetry exporters (tests/metric_helpers.py).
+
+* feat(evals): golden-question evaluation harness, in CI and nightly
+
+Audit FEAT-8.
+
+- evals/: - a seeded shop database (with COMMENTs); - 14 golden questions with portable reference
+  SQL; - scoring on results rather than SQL text: values normalised; column names, order and extra
+  columns tolerated; row order only for top-N cases; - a runner (python -m evals.run). - CI runs
+  `make eval-replay` on the Postgres service with recorded model answers and requires 100%. Two
+  answers fail first and pass only through self-correction. - .github/workflows/eval.yaml runs `make
+  eval` nightly against the real model, fails below 0.8 and uploads the report. It skips with a
+  notice until an OPENAI_API_KEY repository secret exists. - --self-correction-attempts 0 and
+  --no-semantic-context measure what those features are worth. - evals/ is linted, type-checked and
+  under the 100% coverage gate, and is kept out of the wheel and the Docker image.
+
+* docs: evaluation harness, self-correction and semantic context
+
+- evals/README.md: running the harness, how scoring works, adding cases. - docs/architecture.md:
+  what the model sees, the retry rules, measuring accuracy. - README and .env.example list the new
+  settings. The README notes that sampled values go to the LLM provider. - Backlog: Phase 4a ticked,
+  plus the audit-log decision.
+
+* feat(controls): query audit log, daily token budgets, cursor pagination and an EXPLAIN cost gate
+
+Audit FEAT-1, FEAT-9, FEAT-4 and FEAT-5.
+
+- Audit log: - One row in audit.query_log per request that reaches the pipeline: answered, cached,
+  paged or failed. Each row records who, a hash of the question, the SQL that ran, the outcome code,
+  attempts, rows, latency, tokens and the SQL model. - It is written through AUDIT_DATABASE_URL as a
+  role that may only INSERT (example/audit_role.sql; compose runs it on first start). GENERATED
+  ALWAYS identity and no RETURNING mean the role needs no SELECT or sequence privilege. The query
+  role is refused the schema. - A failed write is counted (aibi.audit.failures), not fatal. - Token
+  budgets: - CLIENT_DAILY_TOKEN_BUDGET (with CLIENT_TOKEN_BUDGETS overrides) and
+  GLOBAL_DAILY_TOKEN_BUDGET, as Redis counters per UTC day. - Checked before the first LLM call;
+  cache hits and pages are free. Over budget returns 429 budget_exceeded with Retry-After to
+  midnight UTC. - Tokens are recorded even for failed requests. - Pagination: - `limit` on the
+  request, `next_cursor` on the response, and POST /api/query/next. - Cursors are HMAC-signed
+  (CURSOR_SECRET), expire, are bound to the client, and are refused once the scope changes. - A page
+  re-checks the carried SQL with the guard and runs it wrapped in LIMIT/OFFSET (built from the AST),
+  with no LLM call. - Cost gate: with MAX_QUERY_COST / MAX_QUERY_ROWS_ESTIMATE set, EXPLAIN (FORMAT
+  JSON) runs in the READ ONLY transaction first. Over a cap returns 422 query_too_expensive, which
+  is fed back to self-correction. - AppError can carry response headers (Retry-After). The pipeline
+  fills a RunRecord as it goes, which the audit log and the budget both read. - Startup: a
+  CURSOR_SECRET under 32 characters is refused. Outside development, a missing CURSOR_SECRET or
+  AUDIT_DATABASE_URL is warned about. - CI runs audit_role.sql, and the integration suite proves the
+  audit role can only INSERT, pages partition a result, and the cost gate works on real plans.
+
+* docs: audit log, token budgets, pagination and the cost gate
+
+- README covers: - the controls feature section; - the new settings; - `limit`, `next_cursor` and
+  /api/query/next in the API usage, and the new error codes. - docs/architecture.md: the request
+  path with the audit and budget steps, how pages run, and how each control fails. -
+  example/README.md: the third (audit) role and the manual commands for existing volumes. -
+  .env.example lists the new settings. - Backlog: Phase 4b ticked, with its deviations.
+
+* fix(security): resolve CTE names with Postgres scoping in the SQL guard
+
+The guard exempted every unqualified table whose name matched any CTE in the statement from the
+  table allowlist. Postgres doesn't scope CTE names that way: a non-recursive CTE is not visible
+  inside its own body or in the CTEs before it. So in
+
+WITH secrets AS (SELECT * FROM secrets) SELECT * FROM secrets
+
+the inner `secrets` is the real table. The guard passed it with QUERYABLE_TABLES not listing it, and
+  the read-only role's schema-wide SELECT then let it run (verified on Postgres 18). This bypassed
+  the query scope (SEC-7), not the read-only enforcement (SEC-2).
+
+A table reference now counts as a CTE only if that CTE is visible where the reference appears: -
+  earlier CTEs in the same WITH list (all of them, itself included, with RECURSIVE); - the CTEs of
+  the query it belongs to, and of every enclosing query.
+
+Tests cover self-shadowing, forward references, CTEs local to a subquery, chained CTEs and recursive
+  CTEs.
+
+* feat(api): versioned /api/v1, one error shape, security headers, CORS allowlist and a body size
+  limit
+
+Audit FEAT-6.
+
+- Routes: - The query endpoints live under /api/v1. - /api/query and /api/query/next keep working,
+  but are left out of the schema and answer with `Deprecation: true` and a `Link` to the successor
+  (on errors too). - Health stays unversioned at /api/health. - /docs, /redoc and /openapi.json are
+  on in development only, unless DOCS_ENABLED says otherwise. - Every error has the same body,
+  {detail, code, request_id}: - HTTP errors map to unauthorized, not_found, method_not_allowed,
+  rate_limited or http_error; - validation errors use invalid_request, with a readable `detail` and
+  the per-field `errors`. - The query routes declare ErrorResponse for 401/413/422/429/502/503/504
+  in OpenAPI. - SecurityHeadersMiddleware (outermost, so even the JSON 500 gets them): - nosniff,
+  X-Frame-Options DENY and no-referrer; - a deny-all CSP except on the docs; - Cache-Control
+  no-store on /api; - HSTS only when HSTS_MAX_AGE is set. - CORS: off unless CORS_ORIGINS lists
+  explicit http(s) origins (no wildcard). No credentials; the rate-limit and request-id headers are
+  exposed to browsers. - BodySizeLimitMiddleware (MAX_REQUEST_BYTES, default 64 KiB) returns 413
+  request_too_large up front from Content-Length, and for chunked bodies as soon as the stream
+  passes the cap. - Tests, the Streamlit demo and its tests use /api/v1.
+
+* feat(access): per-client tables, redactions and row filters
+
+Audit FEAT-7.
+
+- ACCESS_POLICY_FILE (TOML; example/access_policy.toml) gives each client, and an optional
+  [default], the tables it may use, extra redacted columns, and a row filter per table. Filters must
+  be plain conditions on the table's columns (no subqueries, tables, aggregates or windows) and pass
+  the SQL guard; they are validated at startup. - The client's scope is the global one, narrowed
+  (cached per client and global fingerprint). It drives the prompt, the guard, the response cache
+  key and the cursor fingerprint, so different access never shares a cache entry or a cursor.
+  Sampled column values are dropped for row-filtered tables, and foreign keys and comments are
+  pruned. - apply_row_filters rewrites every reference to a filtered table in the checked SQL into
+  (SELECT * FROM t WHERE <filter>) AS <alias>. That covers joins, subqueries, CTE bodies and set
+  operations, using Postgres's CTE scoping so a CTE named like the table can't hide the real read.
+  Pages are filtered the same way. - Integration test on Postgres covers a plain read, a shadowing
+  CTE and a self-join.
+
+* docs: API hygiene, per-client scoping, and the CTE scoping fix
+
+- README: - the per-client scoping and API hygiene sections; - the new settings; - /api/v1 in every
+  example, and the single error shape. - docs/architecture.md: the middleware stack, client scope
+  narrowing, how row filters are applied, and CTE scoping. - .env.example: ACCESS_POLICY_FILE,
+  DOCS_ENABLED, CORS_ORIGINS, MAX_REQUEST_BYTES and HSTS_MAX_AGE. - Backlog: Phase 5 ticked and the
+  post-audit guard fix recorded. The backlog is complete.
+
+
 ## v1.3.0 (2026-11-28)
 
 ### Features

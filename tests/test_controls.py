@@ -133,9 +133,9 @@ def test_pipeline_without_budget_explains_cached_answers(app, client, sample_pro
     from ai_bi_analytics.api.deps import get_spend_budget
 
     app.dependency_overrides[get_spend_budget] = lambda: None
-    client.post("/api/query", json={"question": "show all", "explain": False})
+    client.post("/api/v1/query", json={"question": "show all", "explain": False})
 
-    response = client.post("/api/query", json={"question": "show all"})
+    response = client.post("/api/v1/query", json={"question": "show all"})
 
     assert response.json()["explanation"] == "Fake explanation."
 
@@ -177,9 +177,9 @@ def test_route_refuses_over_budget_but_serves_cache_hits(
     monkeypatch.setattr(budgets, "client_daily_token_budget", 30)
     question = {"question": "show all products"}
 
-    assert client.post("/api/query", json=question).status_code == 200  # 30 tokens
-    cached = client.post("/api/query", json=question)
-    refused = client.post("/api/query", json={"question": "something new"})
+    assert client.post("/api/v1/query", json=question).status_code == 200  # 30 tokens
+    cached = client.post("/api/v1/query", json=question)
+    refused = client.post("/api/v1/query", json={"question": "something new"})
 
     assert cached.status_code == 200
     assert refused.status_code == 429
@@ -192,7 +192,7 @@ def test_route_refuses_over_budget_but_serves_cache_hits(
 def test_failed_requests_still_count_tokens(client, fake_llm, budgets, fake_redis):
     fake_llm.sql = "DROP TABLE products"
 
-    client.post("/api/query", json={"question": "drop it"})
+    client.post("/api/v1/query", json={"question": "drop it"})
 
     (key,) = fake_redis.keys("spend:*:client:test-client")
     assert int(fake_redis.get(key)) == 30  # two failed attempts, 15 each
@@ -203,9 +203,9 @@ def test_explaining_a_cached_answer_checks_the_budget(
 ):
     monkeypatch.setattr(budgets, "client_daily_token_budget", 15)
     question = {"question": "show all products"}
-    client.post("/api/query", json={**question, "explain": False})  # 15 tokens
+    client.post("/api/v1/query", json={**question, "explain": False})  # 15 tokens
 
-    response = client.post("/api/query", json=question)
+    response = client.post("/api/v1/query", json=question)
 
     assert response.status_code == 429
 
@@ -280,7 +280,7 @@ def test_random_cursor_key_without_a_secret(settings):
 
 
 def ask(client, **body):
-    response = client.post("/api/query", json={"question": "all names", **body})
+    response = client.post("/api/v1/query", json={"question": "all names", **body})
     assert response.status_code == 200, response.text
     return response.json()
 
@@ -289,7 +289,7 @@ def test_pages_walk_the_whole_result(client, sample_products, fake_llm):
     fake_llm.sql = "SELECT name FROM products ORDER BY name"
 
     first = ask(client, limit=2, explain=False)
-    second = client.post("/api/query/next", json={"cursor": first["next_cursor"]})
+    second = client.post("/api/v1/query/next", json={"cursor": first["next_cursor"]})
 
     assert [r["name"] for r in first["result"]] == ["Laptop", "Phone"]
     assert first["truncated"] is True
@@ -304,9 +304,9 @@ def test_middle_pages_carry_a_cursor(client, sample_products, fake_llm):
     fake_llm.sql = "SELECT name FROM products ORDER BY name"
     first = ask(client, limit=1, explain=False)
 
-    second = client.post("/api/query/next", json={"cursor": first["next_cursor"]})
+    second = client.post("/api/v1/query/next", json={"cursor": first["next_cursor"]})
     third = client.post(
-        "/api/query/next", json={"cursor": second.json()["next_cursor"]}
+        "/api/v1/query/next", json={"cursor": second.json()["next_cursor"]}
     )
 
     assert second.json()["result"] == [{"name": "Phone"}]
@@ -318,7 +318,7 @@ def test_query_with_its_own_limit_pages_within_it(client, sample_products, fake_
     fake_llm.sql = "SELECT name FROM products ORDER BY name LIMIT 2"
     first = ask(client, limit=1, explain=False)
 
-    second = client.post("/api/query/next", json={"cursor": first["next_cursor"]})
+    second = client.post("/api/v1/query/next", json={"cursor": first["next_cursor"]})
 
     assert second.json()["result"] == [{"name": "Phone"}]
     assert second.json()["next_cursor"] is None
@@ -335,8 +335,8 @@ def test_cached_answers_get_a_fresh_cursor_per_client(
     app.dependency_overrides[verify_api_key] = lambda: Principal("someone-else")
 
     theirs = ask(client, limit=2, explain=False)
-    page = client.post("/api/query/next", json={"cursor": theirs["next_cursor"]})
-    stolen = client.post("/api/query/next", json={"cursor": mine["next_cursor"]})
+    page = client.post("/api/v1/query/next", json={"cursor": theirs["next_cursor"]})
+    stolen = client.post("/api/v1/query/next", json={"cursor": mine["next_cursor"]})
 
     assert theirs["next_cursor"] != mine["next_cursor"]
     assert page.status_code == 200
@@ -352,7 +352,7 @@ def test_stale_cursor_after_schema_change(
     changed = QueryScope(schema="public", columns={"products": [("name", "TEXT")]})
     resources.schema.get = lambda db: changed  # type: ignore[method-assign]
 
-    response = client.post("/api/query/next", json={"cursor": first["next_cursor"]})
+    response = client.post("/api/v1/query/next", json={"cursor": first["next_cursor"]})
 
     assert response.status_code == 422
     assert "schema changed" in response.json()["detail"]
@@ -363,7 +363,7 @@ def test_pagination_needs_a_signer(app, client, sample_products, fake_llm):
     app.dependency_overrides[get_cursor_signer] = lambda: None
 
     first = ask(client, limit=1, explain=False)
-    response = client.post("/api/query/next", json={"cursor": "x.y"})
+    response = client.post("/api/v1/query/next", json={"cursor": "x.y"})
 
     assert first["truncated"] is True and first["next_cursor"] is None
     assert response.status_code == 422
@@ -372,7 +372,7 @@ def test_pagination_needs_a_signer(app, client, sample_products, fake_llm):
 
 def test_limit_is_bounded_by_max_result_rows(client, settings):
     response = client.post(
-        "/api/query",
+        "/api/v1/query",
         json={"question": "all names", "limit": settings.max_result_rows + 1},
     )
 
@@ -503,7 +503,7 @@ def rows(log):
 
 
 def test_answered_queries_are_audited(client, sample_products, audit, settings):
-    response = client.post("/api/query", json={"question": "show all products"})
+    response = client.post("/api/v1/query", json={"question": "show all products"})
 
     (row,) = rows(audit)
     assert row["outcome"] == "ok" and row["source"] == "llm"
@@ -523,16 +523,16 @@ def test_questions_are_stored_only_when_logging_allows(
 ):
     monkeypatch.setattr(settings, "log_questions", True)
 
-    client.post("/api/query", json={"question": "show all products"})
+    client.post("/api/v1/query", json={"question": "show all products"})
 
     assert rows(audit)[0]["question"] == "show all products"
 
 
 def test_failures_and_cache_hits_are_audited(client, sample_products, audit, fake_llm):
-    client.post("/api/query", json={"question": "show all products"})
-    client.post("/api/query", json={"question": "show all products"})
+    client.post("/api/v1/query", json={"question": "show all products"})
+    client.post("/api/v1/query", json={"question": "show all products"})
     fake_llm.sql = "DROP TABLE products"
-    client.post("/api/query", json={"question": "drop it"})
+    client.post("/api/v1/query", json={"question": "drop it"})
 
     ok, hit, failed = rows(audit)
     assert hit["source"] == "cache" and hit["input_tokens"] == 0
@@ -544,7 +544,7 @@ def test_pages_are_audited(client, sample_products, audit, fake_llm):
     fake_llm.sql = "SELECT name FROM products ORDER BY name"
     first = ask(client, limit=2, explain=False)
 
-    client.post("/api/query/next", json={"cursor": first["next_cursor"]})
+    client.post("/api/v1/query/next", json={"cursor": first["next_cursor"]})
 
     page = rows(audit)[1]
     assert (page["endpoint"], page["source"], page["row_count"]) == ("next", "page", 1)
@@ -557,7 +557,7 @@ def test_audit_write_failure_does_not_fail_the_request(
     audit.table.metadata.drop_all(audit.engine)
     before = metric_total("aibi.audit.failures")
 
-    response = client.post("/api/query", json={"question": "show all products"})
+    response = client.post("/api/v1/query", json={"question": "show all products"})
 
     assert response.status_code == 200
     assert "Audit log write failed" in caplog.text

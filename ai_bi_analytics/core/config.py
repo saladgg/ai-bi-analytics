@@ -178,6 +178,23 @@ class Settings(BaseSettings):
     )
     audit_schema: str = Field(default="audit", alias="AUDIT_SCHEMA")
 
+    # Per-client tables, redactions and row filters (audit FEAT-7); TOML.
+    access_policy_file: Path | None = Field(default=None, alias="ACCESS_POLICY_FILE")
+
+    # API hygiene (audit FEAT-6).
+    # Interactive docs (/docs, /redoc, /openapi.json): None means on in
+    # development only.
+    docs_enabled: bool | None = Field(default=None, alias="DOCS_ENABLED")
+    # Browser origins allowed to call the API (CORS). Empty: none.
+    cors_origins: Annotated[list[str], NoDecode] = Field(
+        default_factory=list, alias="CORS_ORIGINS"
+    )
+    max_request_bytes: int = Field(
+        default=65_536, ge=1_024, le=10_485_760, alias="MAX_REQUEST_BYTES"
+    )
+    # Strict-Transport-Security max-age; 0 sends no HSTS header.
+    hsts_max_age: int = Field(default=0, ge=0, alias="HSTS_MAX_AGE")
+
     # EXPLAIN cost gate (audit FEAT-5, Postgres only). 0 disables a cap.
     max_query_cost: float = Field(default=0, ge=0, alias="MAX_QUERY_COST")
     max_query_rows_estimate: int = Field(
@@ -224,6 +241,7 @@ class Settings(BaseSettings):
         "redacted_columns",
         "api_keys",
         "client_token_budgets",
+        "cors_origins",
         mode="before",
     )
     @classmethod
@@ -263,6 +281,24 @@ class Settings(BaseSettings):
                 "LOG_LEVEL must be DEBUG, INFO, WARNING, ERROR or CRITICAL"
             )
         return level
+
+    @property
+    def effective_docs_enabled(self) -> bool:
+        if self.docs_enabled is not None:
+            return self.docs_enabled
+        return self.env == "development"
+
+    @field_validator("cors_origins")
+    @classmethod
+    def _origins_are_explicit(cls, value: list[str]) -> list[str]:
+        bad = [
+            o for o in value if o == "*" or not o.startswith(("http://", "https://"))
+        ]
+        if bad:
+            raise ValueError(
+                f"CORS_ORIGINS entries must be explicit http(s) origins, not {bad}"
+            )
+        return [o.rstrip("/") for o in value]
 
     @property
     def effective_log_format(self) -> Literal["json", "text"]:

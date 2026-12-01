@@ -67,7 +67,7 @@ def test_guard_rejection_is_fed_back_and_fixed(client, sample_products, answers)
     provider = answers("SELECT * FROM sales", "SELECT name FROM products")
     before = metric_total("aibi.query.corrections", outcome="fixed")
 
-    response = client.post("/api/query", json=QUESTION)
+    response = client.post("/api/v1/query", json=QUESTION)
 
     assert response.status_code == 200
     assert response.json()["row_count"] == 3
@@ -81,7 +81,7 @@ def test_guard_rejection_is_fed_back_and_fixed(client, sample_products, answers)
 def test_database_error_is_fed_back_and_fixed(client, sample_products, answers):
     provider = answers("SELECT colour FROM products", "SELECT name FROM products")
 
-    response = client.post("/api/query", json=QUESTION)
+    response = client.post("/api/v1/query", json=QUESTION)
 
     assert response.status_code == 200
     assert response.json()["result"][0] == {"name": "Laptop"}
@@ -93,7 +93,7 @@ def test_gives_up_after_the_configured_attempts(client, answers, settings, monke
     provider = answers("SELECT * FROM a", "SELECT * FROM b", "SELECT * FROM c")
     before = metric_total("aibi.query.corrections", outcome="failed")
 
-    response = client.post("/api/query", json=QUESTION)
+    response = client.post("/api/v1/query", json=QUESTION)
 
     assert response.status_code == 422
     assert response.json()["detail"] == "Unknown table 'c'."
@@ -105,7 +105,7 @@ def test_zero_attempts_disables_self_correction(client, answers, settings, monke
     monkeypatch.setattr(settings, "self_correction_attempts", 0)
     provider = answers("SELECT colour FROM products")
 
-    response = client.post("/api/query", json=QUESTION)
+    response = client.post("/api/v1/query", json=QUESTION)
 
     assert response.status_code == 422
     assert response.json()["code"] == "query_failed"
@@ -142,7 +142,7 @@ def test_timeouts_are_not_retried(client, app, answers):
 
     app.dependency_overrides[deps.get_query_pipeline] = pipeline_with_timeout
 
-    response = client.post("/api/query", json=QUESTION)
+    response = client.post("/api/v1/query", json=QUESTION)
 
     assert response.status_code == 504
     assert len(provider.sql_calls) == 1
@@ -240,7 +240,7 @@ def test_context_reaches_the_prompt_and_the_cache_key(
     )
     app.dependency_overrides[get_semantic_context] = lambda: context
 
-    client.post("/api/query", json=QUESTION)
+    client.post("/api/v1/query", json=QUESTION)
 
     prompt = fake_llm.sql_calls[0]["prompt"]
     assert "<glossary>\n- big: revenue over 1000\n</glossary>" in prompt

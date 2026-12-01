@@ -130,15 +130,15 @@ def test_lua_script_loads_independently_of_working_directory(tmp_path, monkeypat
 def test_query_endpoint_returns_rate_limit_headers_then_429(client, sample_products):
     payload = {"question": "show all products"}
 
-    first = client.post("/api/query", json=payload)
+    first = client.post("/api/v1/query", json=payload)
     assert first.status_code == 200
     assert first.headers["X-RateLimit-Limit"] == str(LIMIT)
     assert first.headers["X-RateLimit-Remaining"] == str(LIMIT - 1)
 
     for _ in range(LIMIT - 1):
-        client.post("/api/query", json=payload)
+        client.post("/api/v1/query", json=payload)
 
-    blocked = client.post("/api/query", json=payload)
+    blocked = client.post("/api/v1/query", json=payload)
     assert blocked.status_code == 429
     assert "Retry-After" in blocked.headers
 
@@ -148,7 +148,7 @@ def test_error_responses_keep_rate_limit_headers(client, fake_llm):
     still reports the caller's remaining budget."""
     fake_llm.sql = "DROP TABLE products"
 
-    response = client.post("/api/query", json={"question": "drop it"})
+    response = client.post("/api/v1/query", json={"question": "drop it"})
 
     assert response.status_code == 422
     assert response.headers["X-RateLimit-Limit"] == str(LIMIT)

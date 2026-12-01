@@ -18,7 +18,7 @@ QUESTION = {"question": "show all products"}
 
 
 def ask(client, **extra):
-    response = client.post("/api/query", json={**QUESTION, **extra})
+    response = client.post("/api/v1/query", json={**QUESTION, **extra})
     assert response.status_code == 200, response.text
     return response.json()
 

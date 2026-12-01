@@ -167,11 +167,12 @@ STAGES = [
 
 def test_query_produces_request_and_stage_spans(client, sample_products):
     assert (
-        client.post("/api/query", json={"question": "show products"}).status_code == 200
+        client.post("/api/v1/query", json={"question": "show products"}).status_code
+        == 200
     )
 
     spans = {span.name: span for span in finished_spans()}
-    request = spans["POST /api/query"]
+    request = spans["POST /api/v1/query"]
     for stage in STAGES:
         assert spans[stage].parent.span_id == request.context.span_id, stage
     assert spans["query.execute"].attributes["aibi.query.rows"] == 3
@@ -271,7 +272,7 @@ def test_query_metrics_llm_then_cache(client, sample_products):
     rows = metric_total("aibi.query.rows")
 
     for _ in range(2):
-        client.post("/api/query", json={"question": "metrics question"})
+        client.post("/api/v1/query", json={"question": "metrics question"})
 
     assert (
         metric_total("aibi.queries", source="llm", client_id="test-client") - llm == 1
@@ -289,7 +290,7 @@ def test_truncation_metric(client, sample_products, settings, monkeypatch):
     monkeypatch.setattr(settings, "max_result_rows", 1)
     before = metric_total("aibi.query.truncated")
 
-    client.post("/api/query", json={"question": "truncate me"})
+    client.post("/api/v1/query", json={"question": "truncate me"})
 
     assert metric_total("aibi.query.truncated") - before == 1
 
@@ -298,7 +299,7 @@ def test_error_metric_by_code(client, fake_llm):
     fake_llm.sql = "DROP TABLE products"
     before = metric_total("aibi.errors", code="unsafe_sql")
 
-    assert client.post("/api/query", json={"question": "drop it"}).status_code == 422
+    assert client.post("/api/v1/query", json={"question": "drop it"}).status_code == 422
 
     assert metric_total("aibi.errors", code="unsafe_sql") - before == 1
 
@@ -323,7 +324,7 @@ def test_rate_limit_denial_metric(client, sample_products, settings):
     before = metric_total("aibi.rate_limit.denials")
 
     for _ in range(settings.rate_limit_requests + 1):
-        client.post("/api/query", json={"question": "again and again"})
+        client.post("/api/v1/query", json={"question": "again and again"})
 
     assert metric_total("aibi.rate_limit.denials") - before == 1
 

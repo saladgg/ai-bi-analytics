@@ -104,7 +104,7 @@ def test_query_succeeds_with_cache_down(
     monkeypatch.setattr(fake_redis, "get", redis_down)
     monkeypatch.setattr(fake_redis, "setex", redis_down)
 
-    response = client.post("/api/query", json={"question": "show products"})
+    response = client.post("/api/v1/query", json={"question": "show products"})
 
     assert response.status_code == 200
     assert response.json()["row_count"] == 3
@@ -119,7 +119,7 @@ def test_limiter_fails_closed_by_default(client, fake_redis, monkeypatch):
     monkeypatch.setattr(fake_redis, "evalsha", redis_down)
     monkeypatch.setattr(fake_redis, "eval", redis_down)
 
-    response = client.post("/api/query", json={"question": "show products"})
+    response = client.post("/api/v1/query", json={"question": "show products"})
 
     assert response.status_code == 503
     assert response.json()["code"] == "dependency_unavailable"
@@ -133,7 +133,7 @@ def test_limiter_can_fail_open(
     monkeypatch.setattr(fake_redis, "evalsha", redis_down)
     monkeypatch.setattr(fake_redis, "eval", redis_down)
 
-    response = client.post("/api/query", json={"question": "show products"})
+    response = client.post("/api/v1/query", json={"question": "show products"})
 
     assert response.status_code == 200
     assert response.headers["X-RateLimit-Limit"] == str(settings.rate_limit_requests)

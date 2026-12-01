@@ -10,11 +10,12 @@ from ai_bi_analytics.api.deps import (
 )
 from ai_bi_analytics.core.config import Settings
 from ai_bi_analytics.core.security import Principal
+from ai_bi_analytics.schemas.errors import QUERY_ERROR_RESPONSES
 from ai_bi_analytics.schemas.query import PageRequest, QueryRequest, QueryResponse
 from ai_bi_analytics.services.audit import AuditLog, audited
 from ai_bi_analytics.services.pipeline import QueryPipeline
 
-router = APIRouter()
+router = APIRouter(tags=["query"], responses=QUERY_ERROR_RESPONSES)
 
 
 @router.post("/query", response_model=QueryResponse)

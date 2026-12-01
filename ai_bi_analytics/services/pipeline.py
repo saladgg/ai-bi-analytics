@@ -33,6 +33,7 @@ from ai_bi_analytics.core.errors import (
 )
 from ai_bi_analytics.db.errors import translate_db_error
 from ai_bi_analytics.schemas.query import QueryResponse
+from ai_bi_analytics.services.access_policy import AccessPolicy
 from ai_bi_analytics.services.budget import SpendBudget
 from ai_bi_analytics.services.cache import ResultCache
 from ai_bi_analytics.services.cursors import Cursor, CursorSigner
@@ -41,7 +42,7 @@ from ai_bi_analytics.services.nl_to_sql import PreviousAttempt
 from ai_bi_analytics.services.query_executor import QueryExecutor, QueryResult
 from ai_bi_analytics.services.schema_loader import QueryScope, SchemaProvider
 from ai_bi_analytics.services.semantic_context import SemanticContext
-from ai_bi_analytics.services.sql_validator import SQLGuard
+from ai_bi_analytics.services.sql_validator import SQLGuard, apply_row_filters
 
 logger = logging.getLogger(__name__)
 tracer = trace.get_tracer(__name__)
@@ -121,6 +122,7 @@ class QueryPipeline:
         context: SemanticContext | None = None,
         budget: SpendBudget | None = None,
         cursors: CursorSigner | None = None,
+        access: AccessPolicy | None = None,
     ) -> None:
         self._cfg = cfg
         self.context = context or SemanticContext()
@@ -131,6 +133,15 @@ class QueryPipeline:
         self.cache = cache
         self.budget = budget
         self.cursors = cursors
+        self.access = access
+
+    def _scope(self, db: Session, client_id: str) -> QueryScope:
+        """The client's query scope (audit FEAT-7): the global one, narrowed."""
+        with tracer.start_as_current_span("query.scope"):
+            scope = self.schema.get(db)
+            if self.access is not None:
+                scope = self.access.scope_for(client_id, scope)
+        return scope
 
     def run(
         self,
@@ -175,9 +186,7 @@ class QueryPipeline:
     ) -> QueryResponse:
         client = {"client_id": client_id}
         page_size = limit or self._cfg.max_result_rows
-
-        with tracer.start_as_current_span("query.scope"):
-            scope = self.schema.get(db)
+        scope = self._scope(db, client_id)
 
         with tracer.start_as_current_span("query.cache_lookup") as span:
             cache_key = self.cache.key(
@@ -284,16 +293,18 @@ class QueryPipeline:
         record = record if record is not None else RunRecord()
         record.source = "page"
         cursor = self._signer.parse(token, client_id)
-        with tracer.start_as_current_span("query.scope"):
-            scope = self.schema.get(db)
+        scope = self._scope(db, client_id)
         if cursor.scope_fingerprint != scope.fingerprint:
             raise InvalidCursorError(
                 "The data's schema changed since this cursor was issued. "
                 "Ask the question again."
             )
         with tracer.start_as_current_span("query.validate"):
-            sql = self.guard.page(
-                cursor.sql, scope, limit=cursor.limit, offset=cursor.offset
+            sql = apply_row_filters(
+                self.guard.page(
+                    cursor.sql, scope, limit=cursor.limit, offset=cursor.offset
+                ),
+                scope.row_filters,
             )
         record.sql = sql
         with tracer.start_as_current_span("query.execute") as span:
@@ -372,8 +383,11 @@ class QueryPipeline:
                     # Execute the guard's canonical SQL, never the raw model
                     # output. The model saw exactly `scope`; the guard
                     # enforces the same scope.
-                    sql = self.guard.check(generated.sql, scope, max_rows=page_size)
+                    checked = self.guard.check(generated.sql, scope, max_rows=page_size)
                     base_sql = self.guard.check(generated.sql, scope, max_rows=None)
+                    # The client's row filters go on last, over the checked
+                    # SQL; what runs (and is returned) is the filtered form.
+                    sql = apply_row_filters(checked, scope.row_filters)
                 record.sql = sql
                 with tracer.start_as_current_span("query.execute") as span:
                     result = self.executor.run(db, sql, max_rows=page_size)

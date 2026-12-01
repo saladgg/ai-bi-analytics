@@ -23,6 +23,7 @@ from ai_bi_analytics.core.security import (
     parse_api_key_entry,
 )
 from ai_bi_analytics.resources import Resources
+from ai_bi_analytics.services.access_policy import AccessPolicy
 from ai_bi_analytics.services.audit import AuditLog
 from ai_bi_analytics.services.budget import SpendBudget
 from ai_bi_analytics.services.cache import ResultCache
@@ -88,6 +89,12 @@ def get_cursor_signer(
     return resources.cursors
 
 
+def get_access_policy(
+    resources: Resources = Depends(get_resources),
+) -> AccessPolicy | None:
+    return resources.access
+
+
 def get_spend_budget(
     client: redis.Redis = Depends(get_redis),
     cfg: Settings = Depends(get_app_settings),
@@ -110,6 +117,7 @@ def get_query_pipeline(
     context: SemanticContext = Depends(get_semantic_context),
     budget: SpendBudget = Depends(get_spend_budget),
     cursors: CursorSigner | None = Depends(get_cursor_signer),
+    access: AccessPolicy | None = Depends(get_access_policy),
 ) -> QueryPipeline:
     return QueryPipeline(
         cfg=cfg,
@@ -124,6 +132,7 @@ def get_query_pipeline(
         context=context,
         budget=budget,
         cursors=cursors,
+        access=access,
     )
 
 

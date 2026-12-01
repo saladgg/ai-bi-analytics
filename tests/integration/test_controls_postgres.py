@@ -1,5 +1,6 @@
 """
 Controls on a real PostgreSQL: the INSERT-only audit role (audit FEAT-1),
+per-client row filters (FEAT-7),
 paginated SQL (FEAT-4) and the EXPLAIN cost gate (FEAT-5).
 
 Skipped unless these are set (CI sets all three), e.g. against compose:
@@ -181,3 +182,20 @@ def test_cost_gate_uses_real_plans(readonly_session):
         readonly_session, sql, max_rows=5, cost_limits=CostLimits(10**9, 10**9)
     )
     assert len(rows.rows) == 5
+
+
+def test_row_filters_hold_on_postgres(readonly_session):
+    """Per-client row filters (audit FEAT-7), including a CTE that shadows
+    the table's name and a self-join."""
+    from ai_bi_analytics.services.sql_validator import apply_row_filters
+
+    filters = {TABLE: "id <= 3"}
+    queries = [
+        f"SELECT id FROM {TABLE} ORDER BY id",
+        f"WITH {TABLE} AS (SELECT * FROM {TABLE}) SELECT id FROM {TABLE} ORDER BY id",
+        f"SELECT a.id FROM {TABLE} a JOIN {TABLE} b ON b.id = a.id ORDER BY a.id",
+    ]
+
+    for sql in queries:
+        rows = execute_query(readonly_session, apply_row_filters(sql, filters)).rows
+        assert [r["id"] for r in rows] == [1, 2, 3], sql

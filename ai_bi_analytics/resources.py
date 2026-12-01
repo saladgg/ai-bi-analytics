@@ -19,6 +19,7 @@ from sqlalchemy.orm import Session, sessionmaker
 from ai_bi_analytics.core.config import Settings
 from ai_bi_analytics.core.redis_client import build_redis_client
 from ai_bi_analytics.db.session import build_engine, build_session_factory
+from ai_bi_analytics.services.access_policy import AccessPolicy
 from ai_bi_analytics.services.audit import AuditLog, build_audit_log
 from ai_bi_analytics.services.cursors import CursorSigner
 from ai_bi_analytics.services.llm_client import LLMClient, build_provider
@@ -38,6 +39,7 @@ class Resources:
     context: SemanticContext = field(default_factory=SemanticContext)
     cursors: CursorSigner | None = None
     audit: AuditLog | None = None
+    access: AccessPolicy | None = None
 
     def close(self) -> None:
         """
@@ -81,4 +83,5 @@ def build_resources(cfg: Settings) -> Resources:
         context=SemanticContext.load(cfg.semantic_context_file),
         cursors=build_cursor_signer(cfg),
         audit=build_audit_log(cfg),
+        access=AccessPolicy.load(cfg.access_policy_file),
     )

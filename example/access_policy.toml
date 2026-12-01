@@ -1,0 +1,23 @@
+# Per-client scoping (ACCESS_POLICY_FILE): what each API client may query,
+# within the global QUERYABLE_TABLES / REDACTED_COLUMNS. Client ids are the
+# ones in API_KEYS. See ai_bi_analytics/services/access_policy.py.
+
+# Clients not listed below. Without a [default] section they get the
+# whole global scope.
+[default]
+tables = ["products"]
+
+[clients.finance]
+# No `tables`: every queryable table.
+redacted_columns = ["customers.email"]
+
+[clients.eu-sales]
+tables = ["orders", "order_items", "products", "customers"]
+redacted_columns = ["customers.email"]
+
+# Every read of these tables is wrapped in the condition. It may use
+# columns the client can't see (e.g. a tenant id). For hard isolation,
+# mirror these with Postgres row-level security.
+[clients.eu-sales.row_filters]
+customers = "country IN ('Kenya', 'Uganda', 'Tanzania')"
+orders = "customer_id IN (1, 2, 3, 4, 6, 7, 8)"

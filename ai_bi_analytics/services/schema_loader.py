@@ -55,6 +55,8 @@ class QueryScope:
     column_values: dict[str, dict[str, tuple[str, ...]]] = field(default_factory=dict)
     # table -> "col references other_table.col" notes
     foreign_keys: dict[str, tuple[str, ...]] = field(default_factory=dict)
+    # table -> SQL condition applied to every read (per-client, FEAT-7)
+    row_filters: dict[str, str] = field(default_factory=dict)
 
     @property
     def tables(self) -> frozenset[str]:
@@ -105,6 +107,7 @@ class QueryScope:
                 "column_comments": self.column_comments,
                 "column_values": self.column_values,
                 "foreign_keys": self.foreign_keys,
+                "row_filters": self.row_filters,
             },
             sort_keys=True,
         )

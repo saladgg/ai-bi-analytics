@@ -397,3 +397,42 @@ class SQLGuard:
             .offset(int(offset))
         )
         return wrapped.sql(dialect=DIALECT)
+
+
+def apply_row_filters(sql: str, row_filters: Mapping[str, str]) -> str:
+    """
+    Rewrites every reference to a row-filtered table into a filtered
+    subquery under the same name (audit FEAT-7):
+
+        FROM orders o  ->  FROM (SELECT * FROM orders WHERE <filter>) AS o
+
+    Applied to the guard's canonical SQL just before execution, so it
+    covers every reference: joins, subqueries, CTE bodies and set
+    operations. References that resolve to a CTE are left alone. Views are
+    not rewritten: keep views over filtered tables out of a filtered
+    client's tables (or use Postgres row-level security).
+
+    Args:
+        row_filters: lower-cased table name -> SQL condition.
+    """
+    if not row_filters:
+        return sql
+    tree = sqlglot.parse_one(sql, read=DIALECT)
+    if not isinstance(tree, exp.Expression):  # pragma: no cover - parse_one's type
+        raise UnsafeSQLError("SQL could not be parsed.")
+    for table in list(tree.find_all(exp.Table)):
+        if not isinstance(table.this, exp.Identifier):
+            continue
+        name = table.name.lower()
+        # Only a reference that really resolves to a CTE is skipped; a
+        # same-named table outside the CTE's scope is still filtered.
+        if name not in row_filters or refers_to_cte(table):
+            continue
+        source = exp.Table(this=table.this.copy(), db=table.args.get("db"))
+        filtered = (
+            exp.select("*")
+            .from_(source)
+            .where(sqlglot.condition(row_filters[name], dialect=DIALECT))
+        )
+        table.replace(filtered.subquery(table.alias_or_name))
+    return tree.sql(dialect=DIALECT, comments=False)

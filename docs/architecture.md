@@ -19,6 +19,8 @@ POST /api/query
        ├─ query.generate_sql  LLMClient            structured output: sql, tables_used, assumptions
        ├─ query.validate      SQLGuard             AST guard; returns the SQL that will run
        ├─ query.execute       QueryExecutor        READ ONLY transaction, row cap
+       │    └─ rejected by the guard or failed in the database:
+       │       back to generate_sql with the error (SELF_CORRECTION_ATTEMPTS)
        └─ query.explain       LLMClient            skipped when the request sets explain=false
 ```
 
@@ -73,15 +75,50 @@ class AcmeProvider:
     def close(self) -> None: ...
 ```
 
+## What the model sees
+
+The SQL prompt is built from untrusted-data blocks (`services/nl_to_sql.py`):
+
+| Block | From |
+|---|---|
+| `<schema>` | The query scope: `table(col TYPE, ...)` lines, each followed by `--` notes with the table comment, column comments, the values of low-cardinality text columns, and foreign keys to other in-scope tables |
+| `<glossary>`, `<examples>` | `SEMANTIC_CONTEXT_FILE` (loaded at startup; every example must pass the guard) |
+| `<previous_sql>`, `<error>` | Only on a self-correction retry: the failed query and the guard's message or the database's own error text |
+| `<question>` | The user's question, always last |
+
+Sample values are read on a short-lived read-only connection when the
+scope is (re)built, one `SELECT DISTINCT ... LIMIT n+1` per text column;
+a column that can't be read (privileges, timeout) is skipped. Database
+error text goes to the model on a retry but never to the client, which
+still gets the generic message.
+
+## Self-correction
+
+`QueryPipeline._answer` retries when the guard raises `UnsafeSQLError`
+or the database raises an error that maps to `query_failed` (an error in
+the query). It does not retry timeouts, outages or the database's
+read-only refusals: those are not the model's to fix, and a read-only
+refusal means the guard was bypassed. `aibi.query.corrections{outcome}`
+counts fixed and failed retries, and each query's log line records its
+`attempts`.
+
+## Measuring accuracy
+
+[`evals/`](../evals/README.md) scores golden questions on their results.
+CI runs it with recorded answers on every PR; the nightly workflow runs it
+against the real model. Compare runs with `--self-correction-attempts 0`
+or `--no-semantic-context` to see what each feature is worth.
+
 ## Caching
 
 | Cache | Where | Key | Invalidation |
 |---|---|---|---|
 | Query scope | in process | (one per process) | `SCHEMA_CACHE_TTL_SECONDS` (default 300 s) |
-| Responses | Redis | normalised question + scope fingerprint + SQL model + row cap | `CACHE_TTL_SECONDS` (default 300 s) |
+| Responses | Redis | normalised question + scope fingerprint + semantic-context fingerprint + SQL model + row cap | `CACHE_TTL_SECONDS` (default 300 s) |
 
 The scope fingerprint hashes everything that changes an answer (schema,
-visible columns and types, redactions), so a schema change produces new
+visible columns and types, redactions, comments, foreign keys, sampled
+values), so a schema change produces new
 keys rather than stale hits. A schema change reaches the prompt and the
 guard within one scope TTL.
 

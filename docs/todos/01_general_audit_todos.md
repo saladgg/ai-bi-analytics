@@ -5,33 +5,26 @@ IDs match that file; evidence, file:line references and rationale live
 there. Ship order is phase order. Items within a phase are independent
 unless a dependency is noted.
 
-> **Status (2026-11-28):** **Phases 0–3 shipped.** Phase 0 was released
-> as v1.0.1, Phase 1 as v1.1.0 and Phase 2 as v1.2.0, all through the
-> CI-gated pipeline. Phase 3 (architecture, performance, code quality) is
-> on `feat/phase3-architecture`:
-> - ARCH-2: every tunable is in `Settings`; the engine, Redis and LLM
->   clients are built in the lifespan and closed on shutdown;
-> - ARCH-1: a `QueryPipeline` service assembled through `Depends`; tests
->   use `create_app(settings, resources_factory=…)` and
->   `dependency_overrides`, with no import-path patching left;
-> - ARCH-3 and PERF-2: a provider registry, structured SQL output
->   (`assumptions` reach the client), a model and token cap per task, one
->   SDK client per process with a timeout and retries, and an `explain`
->   flag;
-> - PERF-1: an in-process schema cache, with a fingerprint in the response
->   cache key;
-> - CQ-2, CQ-3, DX-1: the Streamlit demo no longer crashes, mypy runs
->   without its disabled checks, and the Makefile no longer lists phantom
->   targets.
+> **Status (2026-12-01):** **Phases 0–3 shipped** (v1.0.1, v1.1.0,
+> v1.2.0, v1.3.0). Phase 4 ships as two PRs, by decision: 4a (accuracy)
+> and 4b (controls). Phase 5 follows as one PR.
 >
-> The concurrency decision (stay synchronous, size the threadpool) is
-> written up in [`docs/architecture.md`](../architecture.md). The
-> `feat` commits make the next release minor (1.3.0).
+> Phase 4a is on `feat/phase4a-accuracy`:
+> - FEAT-8: an evaluation harness. 14 golden questions on a seeded shop,
+>   scored on results. CI runs them on recorded answers (must be 100%); a
+>   nightly workflow runs the real model and skips until an
+>   `OPENAI_API_KEY` secret exists.
+> - FEAT-2: one bounded self-correction retry on guard rejections and
+>   query errors.
+> - FEAT-3: comments, foreign keys and low-cardinality values in the
+>   schema text, plus an optional glossary and examples file.
+>
+> Decisions: the audit log (FEAT-1) goes in a separate `audit` schema
+> written by an INSERT-only role.
 >
 > **Open decisions:** the broken v1.0.0 release assets (PKG-1) and
 > bumping uv in both repos (OPS-4).
-> **Next:** Phase 4 (capabilities), starting with FEAT-8 (evaluation
-> harness), so FEAT-2 and FEAT-3 can be measured.
+> **Next:** Phase 4b: FEAT-1, FEAT-9, FEAT-4, FEAT-5.
 
 ---
 
@@ -412,14 +405,49 @@ Postgres 18, at 100% line and branch coverage.
 > Accuracy-first ordering. FEAT-2 and FEAT-3 move answer quality the
 > most; FEAT-8 is how you prove it.
 
-- [ ] **FEAT-8 — Evaluation harness** (build first so FEAT-2/3 are
-  measurable): a golden question set against the seed DB, comparing
-  result fingerprints rather than SQL text; deterministic with a mocked LLM
-  in CI and real-model nightly.
-- [ ] **FEAT-2 — Self-correction loop:** one bounded retry feeding the
-  validator or DB error back to the model.
-- [ ] **FEAT-3 — Semantic context:** `COMMENT ON` descriptions, FKs,
-  low-cardinality sample values, a glossary, few-shot examples.
+- [x] **FEAT-8 — Evaluation harness.** — *feat(evals): …*
+  - [x] [`evals/`](../../evals/README.md):
+    - a seeded shop (customers, products, orders, order lines, with
+      `COMMENT`s);
+    - 14 golden questions with portable reference SQL;
+    - scoring on results: values normalised; column names, order and
+      extra columns tolerated; row order only for `ordered` cases.
+  - [x] **Deterministic CI run:** `make eval-replay` uses recorded answers
+    (`replay.toml`) on the Postgres service and must score 100%. Two
+    recorded answers fail first and must be fixed by self-correction.
+    Unit tests run it on SQLite. `evals/` is under the 100% coverage gate.
+  - [x] **Nightly real-model run:** `.github/workflows/eval.yaml` runs
+    `make eval` (fails below 0.8) and uploads `eval-report.json`. It
+    skips with a notice until the `OPENAI_API_KEY` secret exists.
+  - [x] `--self-correction-attempts 0` / `--no-semantic-context` measure
+    FEAT-2 and FEAT-3. With recorded answers and no self-correction the
+    score drops to 12/14.
+- [x] **FEAT-2 — Self-correction loop.** — *feat(llm): …*
+  - [x] `SELF_CORRECTION_ATTEMPTS` (default 1, 0 disables). Guard
+    rejections and database errors that map to `query_failed` are fed back
+    as `<previous_sql>`/`<error>`, with the database's own message
+    (bounded; never sent to the client).
+  - [x] Never retried: timeouts, outages, and read-only refusals (those
+    mean the guard was bypassed).
+  - [x] `aibi.query.corrections{outcome}` metric; `attempts` in the query
+    log; token usage summed across attempts.
+- [x] **FEAT-3 — Semantic context.** — *feat(llm): …*
+  - [x] **Schema notes:** table and column comments; foreign keys between
+    in-scope tables (skipped if either side is redacted); distinct values
+    of text columns with at most `SCHEMA_SAMPLE_VALUES` (default 10) of
+    them.
+  - [x] **Sampling** runs on its own short-lived read-only connection
+    while the scope is rebuilt (once per TTL). Unreadable columns are
+    skipped. Redacted columns are never sampled.
+  - [x] **Context file:** `SEMANTIC_CONTEXT_FILE` (TOML) holds a glossary
+    and up to 20 examples. Each example must pass the guard at startup,
+    and a bad file fails the boot.
+  - [x] **Cache key:** everything above is in the scope fingerprint or the
+    context fingerprint.
+  - [x] *Deviation:* sampled values reach the LLM provider. They are
+    documented as such, and on by default because filters on exact values
+    are the most common miss. Redact or set `SCHEMA_SAMPLE_VALUES=0` for
+    sensitive columns.
 - [ ] **FEAT-1 — Query audit log** (separate writable store; the app's
   query role stays read-only).
 - [ ] **FEAT-9 — Spend controls:** per-client token/cost budgets from

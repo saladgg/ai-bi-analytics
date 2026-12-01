@@ -64,15 +64,15 @@ This project demonstrates how to ship that capability **safely**: an LLM-backed 
                │ miss
                ▼
         ┌──────────────────────┐
-        │   NL → SQL  (LLM)    │  JSON: sql, tables, assumptions
-        └──────────┬───────────┘
-                   ▼
-        ┌──────────────────────┐
-        │   SQL guard (AST)    │  one read query, known tables
-        └──────────┬───────────┘
-                   ▼
-        ┌──────────────────────┐
-        │   PostgreSQL exec    │  read-only role
+        │   NL → SQL  (LLM)    │◀─┐ JSON: sql, tables, assumptions
+        └──────────┬───────────┘  │
+                   ▼              │ rejected or failed:
+        ┌──────────────────────┐  │ error fed back,
+        │   SQL guard (AST)    │──┤ one retry
+        └──────────┬───────────┘  │
+                   ▼              │
+        ┌──────────────────────┐  │
+        │   PostgreSQL exec    │──┘ read-only role
         └──────────┬───────────┘
                    ▼
         ┌──────────────────────┐
@@ -97,6 +97,14 @@ Generated SQL is parsed into an AST ([sqlglot](https://github.com/tobymao/sqlglo
 
 ### Dynamic schema introspection
 Tables and views in the queryable schema are reflected via SQLAlchemy, narrowed to `QUERYABLE_TABLES` with `REDACTED_COLUMNS` removed, and passed to the LLM. The guard enforces that same scope, so the model is never shown anything it can't query, and the reverse. No hard-coded schema strings means no schema drift between code and prompts. The scope is cached in each process for `SCHEMA_CACHE_TTL_SECONDS` (default 5 minutes), so most requests make no catalog queries.
+
+### Self-correction and semantic context
+The schema the model sees carries more than column names: table and column comments (`COMMENT ON`), foreign keys between in-scope tables, and the values of low-cardinality text columns (`SCHEMA_SAMPLE_VALUES`, so it filters on `'Electronics'` rather than guessing `'electronics'`). An optional `SEMANTIC_CONTEXT_FILE` adds a glossary of business terms and example question/SQL pairs, each checked by the guard at startup. Redacted columns contribute nothing. Sampled values are sent to the LLM provider, so redact sensitive columns or set `SCHEMA_SAMPLE_VALUES=0`.
+
+When the guard rejects the generated SQL, or the database fails it with an error in the query itself (an unknown column, a type mismatch), the query and the error go back to the model for one more try (`SELF_CORRECTION_ATTEMPTS`). Timeouts, outages and the database's read-only refusals are never retried.
+
+### Evaluation harness
+[`evals/`](evals/README.md) runs golden questions through the real pipeline against a seeded shop database and scores the returned rows, not the SQL text. CI runs it on every PR with recorded model answers (deterministic, must score 100%); a nightly workflow runs it against the real model. `--self-correction-attempts 0` and `--no-semantic-context` measure what those features are worth.
 
 ### Task-level LLM interface
 SQL generation asks the model for JSON against a strict schema: the query, the tables it used, and any assumptions it made about an ambiguous question. The assumptions are returned to the client. SQL generation and explanation each have their own model and output cap (`LLM_SQL_*`, `LLM_EXPLAIN_*`). One SDK client per process carries a timeout (`LLM_TIMEOUT_SECONDS`) and bounded retries (`LLM_MAX_RETRIES`), and token usage is logged per query. Providers register by name, so another backend is one class away ([docs/architecture.md](docs/architecture.md#llm-layer)).
@@ -180,13 +188,15 @@ ai-bi-analytics/
 │   │   ├── llm_client.py         # Provider registry + task-level LLM client
 │   │   ├── nl_to_sql.py          # SQL prompt + structured-answer parsing
 │   │   ├── explanation.py        # Explanation prompt
-│   │   ├── schema_loader.py      # Query scope + its in-process cache
+│   │   ├── schema_loader.py      # Query scope (+ comments, FKs, values) and its cache
+│   │   ├── semantic_context.py   # Glossary + example queries file
 │   │   ├── sql_validator.py      # AST SQL guard (sqlglot)
 │   │   ├── query_executor.py     # READ ONLY transaction, always rolled back
 │   │   └── cache.py              # Redis response cache
 │   ├── resources.py              # Engine, Redis and LLM clients, built in lifespan
 │   └── main.py                   # FastAPI app factory
 │
+├── evals/                        # Evaluation harness: golden questions, scoring
 ├── frontend/                     # Streamlit demo UI
 ├── example/
 │   ├── readonly_role.sql         # Least-privilege role the API connects as
@@ -307,6 +317,9 @@ Settings load from the environment (or `.env`) via [`core/config.py`](ai_bi_anal
 | `CACHE_MAX_BYTES` | `512000` | Larger responses aren't cached |
 | `CACHE_TTL_SECONDS` | `300` | Response cache lifetime; `0` disables caching |
 | `SCHEMA_CACHE_TTL_SECONDS` | `300` | How long the introspected query scope is reused per process; `0` reads it every request |
+| `SCHEMA_SAMPLE_VALUES` | `10` | Text columns with at most this many distinct values have them listed in the prompt; `0` disables. The values go to the LLM provider |
+| `SEMANTIC_CONTEXT_FILE` | — | TOML glossary and example queries for the SQL prompt (format: [`evals/context.toml`](evals/context.toml)) |
+| `SELF_CORRECTION_ATTEMPTS` | `1` | Retries after the guard or the database rejects generated SQL, with the error fed back; `0` disables |
 | `RATE_LIMIT_REQUESTS` | `5` | Requests per client per window |
 | `RATE_LIMIT_WINDOW_SECONDS` | `60` | Sliding-window length |
 | `RATE_LIMIT_FAIL_OPEN` | `false` | With Redis unreachable: `false` → 503, `true` → serve unthrottled |
@@ -394,6 +407,8 @@ make lint          # ruff check (incl. bandit-style S rules) + mypy
 make test          # pytest; fails below 100% line + branch coverage
 make audit         # pip-audit: known vulnerabilities in locked dependencies
 make check         # everything CI's test job runs: format-check, lint, audit, test
+make eval-replay   # golden questions with recorded answers (EVAL_DATABASE_URL)
+make eval          # golden questions against the real model
 make api-key CLIENT=<id>   # generate a client key and its API_KEYS entry
 make clean         # wipe caches (.pytest_cache, .ruff_cache, .mypy_cache, ...)
 ```
@@ -464,7 +479,9 @@ Planned work lives in [`docs/todos/`](docs/todos/README.md) as audit findings pa
 - **Phase 2:** liveness and readiness checks, OTLP traces and metrics with JSON logs, a fail-open cache, and a hardened non-root container.
 - **Phase 3:** central configuration with clients built at startup, a `QueryPipeline` service with dependency injection, a task-level LLM interface with structured output, schema caching, and the Streamlit fixes.
 
-Next up is Phase 4 (capabilities), starting with an evaluation harness so answer-quality work is measurable.
+- **Phase 4a:** an evaluation harness (CI on recorded answers, nightly on the real model), self-correction, and semantic context.
+
+Next: Phase 4b (query audit log, spend budgets, pagination, cost gate), then Phase 5 (API hygiene, per-client scoping).
 
 ---
 

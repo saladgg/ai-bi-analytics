@@ -44,15 +44,18 @@ class ResultCache:
         self._redis = client
         self._cfg = cfg
 
-    def key(self, question: str, scope_fingerprint: str) -> str:
+    def key(self, question: str, *fingerprints: str) -> str:
+        """Fingerprints: the query scope's, the semantic context's, ..."""
         return generate_cache_key(
             question,
-            scope_fingerprint,
+            *fingerprints,
             self._cfg.llm_sql_model,
             str(self._cfg.max_result_rows),
         )
 
     def get(self, key: str) -> dict[str, Any] | None:
+        if self._cfg.cache_ttl_seconds <= 0:
+            return None  # caching disabled: don't touch Redis
         try:
             data = self._redis.get(key)
         except RedisError:

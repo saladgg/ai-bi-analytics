@@ -31,6 +31,10 @@ cache_lookups = _meter.create_counter(
     "aibi.cache.lookups",
     description="Response cache lookups, by result (hit, miss or error).",
 )
+query_corrections = _meter.create_counter(
+    "aibi.query.corrections",
+    description="Self-correction retries, by outcome (fixed or failed).",
+)
 schema_cache_lookups = _meter.create_counter(
     "aibi.schema_cache.lookups",
     description="Query-scope cache lookups, by result (hit or miss).",

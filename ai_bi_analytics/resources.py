@@ -9,7 +9,7 @@ Request handlers reach them through the dependencies in ``api/deps.py``.
 
 import logging
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 import redis
 from sqlalchemy import Engine
@@ -20,6 +20,7 @@ from ai_bi_analytics.core.redis_client import build_redis_client
 from ai_bi_analytics.db.session import build_engine, build_session_factory
 from ai_bi_analytics.services.llm_client import LLMClient, build_provider
 from ai_bi_analytics.services.schema_loader import SchemaProvider
+from ai_bi_analytics.services.semantic_context import SemanticContext
 
 logger = logging.getLogger(__name__)
 
@@ -31,6 +32,7 @@ class Resources:
     redis: redis.Redis
     llm: LLMClient
     schema: SchemaProvider
+    context: SemanticContext = field(default_factory=SemanticContext)
 
     def close(self) -> None:
         """
@@ -61,4 +63,5 @@ def build_resources(cfg: Settings) -> Resources:
         redis=build_redis_client(str(cfg.redis_url), cfg.redis_socket_timeout_seconds),
         llm=LLMClient(build_provider(cfg), cfg),
         schema=SchemaProvider(cfg),
+        context=SemanticContext.load(cfg.semantic_context_file),
     )

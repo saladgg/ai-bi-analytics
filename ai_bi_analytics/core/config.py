@@ -11,6 +11,7 @@ directly or builds clients at import time.
 import os
 import re
 from functools import lru_cache
+from pathlib import Path
 from typing import Annotated, Literal
 
 from pydantic import (
@@ -133,6 +134,20 @@ class Settings(BaseSettings):
     cache_ttl_seconds: int = Field(default=300, ge=0, alias="CACHE_TTL_SECONDS")
     schema_cache_ttl_seconds: int = Field(
         default=300, ge=0, alias="SCHEMA_CACHE_TTL_SECONDS"
+    )
+    # Semantic context (audit FEAT-3). Text columns with at most this many
+    # distinct values have them listed in the prompt (0 disables).
+    schema_sample_values: int = Field(
+        default=10, ge=0, le=50, alias="SCHEMA_SAMPLE_VALUES"
+    )
+    # TOML file with a [glossary] and [[examples]] for the SQL prompt.
+    semantic_context_file: Path | None = Field(
+        default=None, alias="SEMANTIC_CONTEXT_FILE"
+    )
+    # Retries after the guard or the database rejects generated SQL, with
+    # the error fed back to the model (audit FEAT-2). 0 disables.
+    self_correction_attempts: int = Field(
+        default=1, ge=0, le=3, alias="SELF_CORRECTION_ATTEMPTS"
     )
 
     max_question_length: int = Field(

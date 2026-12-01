@@ -28,6 +28,7 @@ from ai_bi_analytics.services.llm_client import LLMClient
 from ai_bi_analytics.services.pipeline import QueryPipeline
 from ai_bi_analytics.services.query_executor import QueryExecutor
 from ai_bi_analytics.services.schema_loader import SchemaProvider
+from ai_bi_analytics.services.semantic_context import SemanticContext
 from ai_bi_analytics.services.sql_validator import SQLGuard
 
 api_key_header = APIKeyHeader(
@@ -68,6 +69,12 @@ def get_schema_provider(
     return resources.schema
 
 
+def get_semantic_context(
+    resources: Resources = Depends(get_resources),
+) -> SemanticContext:
+    return resources.context
+
+
 def get_result_cache(
     client: redis.Redis = Depends(get_redis),
     cfg: Settings = Depends(get_app_settings),
@@ -80,6 +87,7 @@ def get_query_pipeline(
     llm: LLMClient = Depends(get_llm),
     schema: SchemaProvider = Depends(get_schema_provider),
     cache: ResultCache = Depends(get_result_cache),
+    context: SemanticContext = Depends(get_semantic_context),
 ) -> QueryPipeline:
     return QueryPipeline(
         cfg=cfg,
@@ -88,6 +96,7 @@ def get_query_pipeline(
         guard=SQLGuard(cfg.max_result_rows),
         executor=QueryExecutor(cfg.max_result_rows),
         cache=cache,
+        context=context,
     )
 
 

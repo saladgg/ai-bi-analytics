@@ -34,3 +34,5 @@ tests/
 docs/
 frontend/
 example/
+evals/
+eval-report.json

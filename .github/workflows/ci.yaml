@@ -88,6 +88,14 @@ jobs:
             | tee /tmp/integration.txt
           ! grep -q "skipped" /tmp/integration.txt
 
+      - name: Evaluation harness (recorded answers, Postgres)
+        # Golden questions through the real pipeline with recorded model
+        # answers (evals/replay.toml): deterministic and free. Must score
+        # 100%. The real-model run is nightly (eval.yaml).
+        env:
+          EVAL_DATABASE_URL: ${{ env.TEST_POSTGRES_OWNER_URL }}
+        run: make eval-replay
+
       - name: Upload coverage (Coveralls)
         # Non-blocking: the 100% gate above is the real check. Needs the
         # repository enabled on coveralls.io.

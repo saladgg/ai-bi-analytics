@@ -17,8 +17,12 @@ class AppError(Exception):
     code: str = "internal_error"
     default_message: str = "Internal server error."
 
-    def __init__(self, message: str | None = None) -> None:
+    def __init__(
+        self, message: str | None = None, *, headers: dict[str, str] | None = None
+    ) -> None:
         self.public_message = message or self.default_message
+        # Extra response headers, e.g. Retry-After.
+        self.headers = headers or {}
         super().__init__(self.public_message)
 
 
@@ -40,6 +44,16 @@ class QueryExecutionError(AppError):
     )
 
 
+class QueryTooExpensiveError(AppError):
+    """The planner's estimate is over the configured cost or row cap."""
+
+    status_code = status.HTTP_422_UNPROCESSABLE_CONTENT
+    code = "query_too_expensive"
+    default_message = (
+        "The query is estimated to be too expensive to run. Try a narrower question."
+    )
+
+
 class QueryTimeoutError(AppError):
     status_code = status.HTTP_504_GATEWAY_TIMEOUT
     code = "query_timeout"
@@ -56,3 +70,19 @@ class DependencyUnavailableError(AppError):
     status_code = status.HTTP_503_SERVICE_UNAVAILABLE
     code = "dependency_unavailable"
     default_message = "A backing service is unavailable. Try again shortly."
+
+
+class BudgetExceededError(AppError):
+    """A daily token budget is used up (audit FEAT-9)."""
+
+    status_code = status.HTTP_429_TOO_MANY_REQUESTS
+    code = "budget_exceeded"
+    default_message = "The daily LLM budget is used up. Try again tomorrow."
+
+
+class InvalidCursorError(AppError):
+    """A pagination cursor is malformed, tampered with, expired or stale."""
+
+    status_code = status.HTTP_422_UNPROCESSABLE_CONTENT
+    code = "invalid_cursor"
+    default_message = "The cursor is invalid or has expired. Ask the question again."

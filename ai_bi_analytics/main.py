@@ -107,7 +107,7 @@ def _app_error_response(exc: AppError, request: Request) -> JSONResponse:
     return JSONResponse(
         # A fresh response would drop headers the route already set; keep
         # the rate-limit headers so clients see them on errors too.
-        headers=getattr(request.state, "rate_limit_headers", None),
+        headers={**getattr(request.state, "rate_limit_headers", {}), **exc.headers},
         status_code=exc.status_code,
         content=error_body(exc.code, exc.public_message),
     )

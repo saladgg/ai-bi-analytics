@@ -150,6 +150,40 @@ class Settings(BaseSettings):
         default=1, ge=0, le=3, alias="SELF_CORRECTION_ATTEMPTS"
     )
 
+    # Daily LLM token budgets (audit FEAT-9), reset at 00:00 UTC. 0 means
+    # unlimited. CLIENT_TOKEN_BUDGETS overrides the per-client default:
+    # "client_id:tokens,...".
+    client_daily_token_budget: int = Field(
+        default=0, ge=0, alias="CLIENT_DAILY_TOKEN_BUDGET"
+    )
+    client_token_budgets: Annotated[list[str], NoDecode] = Field(
+        default_factory=list, alias="CLIENT_TOKEN_BUDGETS"
+    )
+    global_daily_token_budget: int = Field(
+        default=0, ge=0, alias="GLOBAL_DAILY_TOKEN_BUDGET"
+    )
+
+    # Pagination cursors (audit FEAT-4) are signed with this key. Unset: a
+    # random key per process, so cursors don't survive a restart or work
+    # across replicas.
+    cursor_secret: SecretStr | None = Field(default=None, alias="CURSOR_SECRET")
+    cursor_ttl_seconds: int = Field(
+        default=900, ge=60, le=86_400, alias="CURSOR_TTL_SECONDS"
+    )
+
+    # Query audit log (audit FEAT-1): a separate, INSERT-only connection.
+    # Unset disables the audit log.
+    audit_database_url: str | None = Field(
+        default=None, alias="AUDIT_DATABASE_URL", repr=False
+    )
+    audit_schema: str = Field(default="audit", alias="AUDIT_SCHEMA")
+
+    # EXPLAIN cost gate (audit FEAT-5, Postgres only). 0 disables a cap.
+    max_query_cost: float = Field(default=0, ge=0, alias="MAX_QUERY_COST")
+    max_query_rows_estimate: int = Field(
+        default=0, ge=0, alias="MAX_QUERY_ROWS_ESTIMATE"
+    )
+
     max_question_length: int = Field(
         default=500, ge=10, le=4000, alias="MAX_QUESTION_LENGTH"
     )
@@ -185,7 +219,13 @@ class Settings(BaseSettings):
         extra="ignore",
     )
 
-    @field_validator("queryable_tables", "redacted_columns", "api_keys", mode="before")
+    @field_validator(
+        "queryable_tables",
+        "redacted_columns",
+        "api_keys",
+        "client_token_budgets",
+        mode="before",
+    )
     @classmethod
     def _split_comma_separated(cls, value: object) -> object:
         if isinstance(value, str):
@@ -230,12 +270,33 @@ class Settings(BaseSettings):
             return self.log_format
         return "text" if self.env == "development" else "json"
 
-    @field_validator("queryable_schema")
+    @field_validator("client_token_budgets")
+    @classmethod
+    def _budgets_well_formed(cls, value: list[str]) -> list[str]:
+        for entry in value:
+            client_id, sep, tokens = entry.partition(":")
+            if not sep or not client_id.strip() or not tokens.strip().isdigit():
+                raise ValueError(
+                    "CLIENT_TOKEN_BUDGETS entries must be 'client_id:tokens': "
+                    f"{entry!r}"
+                )
+        return value
+
+    @property
+    def token_budget_overrides(self) -> dict[str, int]:
+        return {
+            client_id.strip(): int(tokens)
+            for client_id, _, tokens in (
+                e.partition(":") for e in self.client_token_budgets
+            )
+        }
+
+    @field_validator("queryable_schema", "audit_schema")
     @classmethod
     def _schema_is_identifier(cls, value: str) -> str:
         # Interpolated into the connection's search_path option.
         if not _IDENTIFIER.match(value):
-            raise ValueError("QUERYABLE_SCHEMA must be a plain SQL identifier")
+            raise ValueError("Schema names must be plain SQL identifiers")
         return value
 
     @field_validator("queryable_tables")

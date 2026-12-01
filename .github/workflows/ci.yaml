@@ -42,6 +42,7 @@ jobs:
       # row cap) against the service container above.
       TEST_POSTGRES_OWNER_URL: postgresql+psycopg2://test_user:test_pwd@localhost:5432/ai_bi_db
       TEST_POSTGRES_READONLY_URL: postgresql+psycopg2://ai_bi_readonly:readonly_pwd@localhost:5432/ai_bi_db
+      TEST_POSTGRES_AUDIT_URL: postgresql+psycopg2://ai_bi_audit_writer:audit_pwd@localhost:5432/ai_bi_db
 
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -64,6 +65,15 @@ jobs:
           -v ro_user=ai_bi_readonly -v ro_password=readonly_pwd
           -v db_name=ai_bi_db -v owner_role=test_user
           -f example/readonly_role.sql
+
+      - name: Create the audit schema and INSERT-only role (shipped script)
+        env:
+          PGPASSWORD: test_pwd
+        run: >-
+          psql -h localhost -U test_user -d ai_bi_db
+          -v audit_user=ai_bi_audit_writer -v audit_password=audit_pwd
+          -v db_name=ai_bi_db -v ro_user=ai_bi_readonly
+          -f example/audit_role.sql
 
       - name: Format check
         # Check-only: `make format` rewrites files and always exits 0.

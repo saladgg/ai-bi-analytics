@@ -16,19 +16,26 @@ database's read-only refusals are never retried.
 
 import hashlib
 import logging
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 from opentelemetry import trace
-from pydantic import ValidationError
+from pydantic import BaseModel, ValidationError
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.orm import Session
 
 from ai_bi_analytics.core import metrics
 from ai_bi_analytics.core.config import Settings
-from ai_bi_analytics.core.errors import QueryExecutionError, UnsafeSQLError
+from ai_bi_analytics.core.errors import (
+    InvalidCursorError,
+    QueryExecutionError,
+    QueryTooExpensiveError,
+    UnsafeSQLError,
+)
 from ai_bi_analytics.db.errors import translate_db_error
 from ai_bi_analytics.schemas.query import QueryResponse
+from ai_bi_analytics.services.budget import SpendBudget
 from ai_bi_analytics.services.cache import ResultCache
+from ai_bi_analytics.services.cursors import Cursor, CursorSigner
 from ai_bi_analytics.services.llm_client import GeneratedSQL, LLMClient, LLMUsage
 from ai_bi_analytics.services.nl_to_sql import PreviousAttempt
 from ai_bi_analytics.services.query_executor import QueryExecutor, QueryResult
@@ -73,9 +80,32 @@ def db_error_feedback(exc: DBAPIError) -> str:
 class Answer:
     generated: GeneratedSQL
     sql: str
+    base_sql: str
     result: QueryResult
-    usage: LLMUsage
     attempts: int
+
+
+@dataclass
+class RunRecord:
+    """
+    What one request did, filled in as the pipeline runs, so it is complete
+    even when the request fails: the audit log (FEAT-1) and the spend
+    budget (FEAT-9) read it.
+    """
+
+    source: str = "llm"  # llm, cache or page
+    sql: str | None = None
+    attempts: int = 0
+    usage: LLMUsage = field(default_factory=LLMUsage)
+    row_count: int | None = None
+    truncated: bool | None = None
+
+
+class CachedAnswer(BaseModel):
+    """A cache entry: the response, plus the uncapped SQL for pagination."""
+
+    response: QueryResponse
+    base_sql: str
 
 
 class QueryPipeline:
@@ -89,6 +119,8 @@ class QueryPipeline:
         executor: QueryExecutor,
         cache: ResultCache,
         context: SemanticContext | None = None,
+        budget: SpendBudget | None = None,
+        cursors: CursorSigner | None = None,
     ) -> None:
         self._cfg = cfg
         self.context = context or SemanticContext()
@@ -97,6 +129,8 @@ class QueryPipeline:
         self.guard = guard
         self.executor = executor
         self.cache = cache
+        self.budget = budget
+        self.cursors = cursors
 
     def run(
         self,
@@ -105,6 +139,8 @@ class QueryPipeline:
         db: Session,
         client_id: str,
         explain: bool = True,
+        limit: int | None = None,
+        record: RunRecord | None = None,
     ) -> QueryResponse:
         """
         Answers a question. Typed errors (``AppError``) and database/Redis
@@ -113,34 +149,77 @@ class QueryPipeline:
 
         Each stage is a span (audit OPS-2); FastAPI's request span is the
         parent, and SQLAlchemy, Redis and LLM spans nest under the stages.
+
+        Args:
+            limit: Page size (default MAX_RESULT_ROWS). When more rows
+                exist, the response carries a ``next_cursor``.
+            record: Filled in with what the request did (for auditing).
         """
+        record = record if record is not None else RunRecord()
+        try:
+            return self._run(question, db, client_id, explain, limit, record)
+        finally:
+            if self.budget is not None:
+                self.budget.record(
+                    client_id, record.usage.input_tokens + record.usage.output_tokens
+                )
+
+    def _run(
+        self,
+        question: str,
+        db: Session,
+        client_id: str,
+        explain: bool,
+        limit: int | None,
+        record: RunRecord,
+    ) -> QueryResponse:
         client = {"client_id": client_id}
+        page_size = limit or self._cfg.max_result_rows
 
         with tracer.start_as_current_span("query.scope"):
             scope = self.schema.get(db)
 
         with tracer.start_as_current_span("query.cache_lookup") as span:
             cache_key = self.cache.key(
-                question, scope.fingerprint, self.context.fingerprint
+                question, scope.fingerprint, self.context.fingerprint, str(page_size)
             )
-            cached = self._cached_response(cache_key)
+            cached = self._cached_answer(cache_key)
             span.set_attribute("aibi.cache.hit", cached is not None)
         if cached is not None:
             metrics.queries.add(1, {**client, "source": "cache"})
-            return self._complete_cached(cached, question, cache_key, explain)
+            record.source = "cache"
+            response = self._complete_cached(
+                cached, question, cache_key, explain, client_id, record
+            )
+            record.sql, record.row_count = response.sql, response.row_count
+            record.truncated = response.truncated
+            return response.model_copy(
+                update={
+                    "next_cursor": self._next_cursor(
+                        cached.base_sql,
+                        response.truncated,
+                        0,
+                        page_size,
+                        scope,
+                        client_id,
+                    )
+                }
+            )
 
-        answer = self._answer(question, scope, db)
+        if self.budget is not None:
+            self.budget.check(client_id)
+        answer = self._answer(question, scope, db, page_size, record)
         generated, sql, result = answer.generated, answer.sql, answer.result
         metrics.query_rows.record(len(result.rows))
         if result.truncated:
             metrics.query_truncations.add(1)
 
-        usage = answer.usage
         explanation: str | None = None
         if explain:
             with tracer.start_as_current_span("query.explain"):
                 explained = self.llm.explain(question, sql, result)
-            explanation, usage = explained.text, usage + explained.usage
+            explanation = explained.text
+            record.usage += explained.usage
 
         logger.info(
             "Query executed",
@@ -152,8 +231,8 @@ class QueryPipeline:
                 "row_count": len(result.rows),
                 "truncated": result.truncated,
                 "attempts": answer.attempts,
-                "llm_input_tokens": usage.input_tokens,
-                "llm_output_tokens": usage.output_tokens,
+                "llm_input_tokens": record.usage.input_tokens,
+                "llm_output_tokens": record.usage.output_tokens,
             },
         )
         metrics.queries.add(1, {**client, "source": "llm"})
@@ -166,15 +245,119 @@ class QueryPipeline:
             explanation=explanation,
             assumptions=list(generated.assumptions),
         )
-        self.cache.set(cache_key, response.model_dump(mode="json"))
-        return response
+        # Cached without a cursor: cursors are per client and expire.
+        self.cache.set(
+            cache_key,
+            CachedAnswer(response=response, base_sql=answer.base_sql).model_dump(
+                mode="json"
+            ),
+        )
+        return response.model_copy(
+            update={
+                "next_cursor": self._next_cursor(
+                    answer.base_sql,
+                    result.truncated,
+                    page_size,
+                    page_size,
+                    scope,
+                    client_id,
+                )
+            }
+        )
 
-    def _answer(self, question: str, scope: QueryScope, db: Session) -> Answer:
+    def page(
+        self,
+        token: str,
+        *,
+        db: Session,
+        client_id: str,
+        record: RunRecord | None = None,
+    ) -> QueryResponse:
+        """
+        The next page of an earlier answer (audit FEAT-4). No LLM call: the
+        cursor carries the validated SQL, which is re-checked against the
+        current scope and run with the next LIMIT/OFFSET.
+
+        Raises:
+            InvalidCursorError: bad, expired, foreign or stale cursor.
+        """
+        record = record if record is not None else RunRecord()
+        record.source = "page"
+        cursor = self._signer.parse(token, client_id)
+        with tracer.start_as_current_span("query.scope"):
+            scope = self.schema.get(db)
+        if cursor.scope_fingerprint != scope.fingerprint:
+            raise InvalidCursorError(
+                "The data's schema changed since this cursor was issued. "
+                "Ask the question again."
+            )
+        with tracer.start_as_current_span("query.validate"):
+            sql = self.guard.page(
+                cursor.sql, scope, limit=cursor.limit, offset=cursor.offset
+            )
+        record.sql = sql
+        with tracer.start_as_current_span("query.execute") as span:
+            result = self.executor.run(db, sql, max_rows=cursor.limit)
+            span.set_attribute("aibi.query.rows", len(result.rows))
+        record.row_count, record.truncated = len(result.rows), result.truncated
+        metrics.queries.add(1, {"client_id": client_id, "source": "page"})
+        return QueryResponse(
+            sql=sql,
+            result=result.rows,
+            row_count=len(result.rows),
+            truncated=result.truncated,
+            explanation=None,
+            next_cursor=self._next_cursor(
+                cursor.sql,
+                result.truncated,
+                cursor.offset + cursor.limit,
+                cursor.limit,
+                scope,
+                client_id,
+            ),
+        )
+
+    @property
+    def _signer(self) -> CursorSigner:
+        if self.cursors is None:
+            raise InvalidCursorError("Pagination is not enabled.")
+        return self.cursors
+
+    def _next_cursor(
+        self,
+        base_sql: str,
+        truncated: bool,
+        next_offset: int,
+        limit: int,
+        scope: QueryScope,
+        client_id: str,
+    ) -> str | None:
+        """A cursor for the rows after ``next_offset``, if there are any."""
+        if not truncated or self.cursors is None:
+            return None
+        return self.cursors.mint(
+            Cursor(
+                client_id=client_id,
+                sql=base_sql,
+                offset=next_offset,
+                limit=limit,
+                scope_fingerprint=scope.fingerprint,
+            )
+        )
+
+    def _answer(
+        self,
+        question: str,
+        scope: QueryScope,
+        db: Session,
+        page_size: int,
+        record: RunRecord,
+    ) -> Answer:
         """Generate, guard and run, retrying with feedback on a bad query."""
         max_attempts = 1 + self._cfg.self_correction_attempts
         previous: PreviousAttempt | None = None
-        usage = LLMUsage()
         for attempt in range(1, max_attempts + 1):
+            record.attempts = attempt
             with tracer.start_as_current_span("query.generate_sql") as span:
                 span.set_attribute("aibi.attempt", attempt)
                 generated = self.llm.generate_sql(
@@ -183,18 +366,20 @@ class QueryPipeline:
                     context=self.context,
                     previous=previous,
                 )
-            usage += generated.usage
+            record.usage += generated.usage
             try:
                 with tracer.start_as_current_span("query.validate"):
                     # Execute the guard's canonical SQL, never the raw model
                     # output. The model saw exactly `scope`; the guard
                     # enforces the same scope.
-                    sql = self.guard.check(generated.sql, scope)
+                    sql = self.guard.check(generated.sql, scope, max_rows=page_size)
+                    base_sql = self.guard.check(generated.sql, scope, max_rows=None)
+                record.sql = sql
                 with tracer.start_as_current_span("query.execute") as span:
-                    result = self.executor.run(db, sql)
+                    result = self.executor.run(db, sql, max_rows=page_size)
                     span.set_attribute("aibi.query.rows", len(result.rows))
                     span.set_attribute("aibi.query.truncated", result.truncated)
-            except UnsafeSQLError as exc:
+            except (UnsafeSQLError, QueryTooExpensiveError) as exc:
                 error = exc.public_message
                 failure: Exception = exc
             except DBAPIError as exc:
@@ -207,7 +392,8 @@ class QueryPipeline:
             else:
                 if attempt > 1:
                     metrics.query_corrections.add(1, {"outcome": "fixed"})
-                return Answer(generated, sql, result, usage, attempt)
+                record.row_count, record.truncated = len(result.rows), result.truncated
+                return Answer(generated, sql, base_sql, result, attempt)
 
             logger.info(
                 "Generated SQL failed (attempt %d of %d)",
@@ -222,32 +408,47 @@ class QueryPipeline:
             previous = PreviousAttempt(sql=generated.sql, error=error)
         raise AssertionError("unreachable")  # pragma: no cover
 
-    def _cached_response(self, key: str) -> QueryResponse | None:
+    def _cached_answer(self, key: str) -> CachedAnswer | None:
         data = self.cache.get(key)
         if data is None:
             return None
         try:
-            return QueryResponse.model_validate(data)
+            return CachedAnswer.model_validate(data)
         except ValidationError:
             # e.g. written by an older version with a different shape.
             logger.warning("Ignoring cache entry with an unexpected shape")
             return None
 
     def _complete_cached(
-        self, cached: QueryResponse, question: str, key: str, explain: bool
+        self,
+        cached: CachedAnswer,
+        question: str,
+        key: str,
+        explain: bool,
+        client_id: str,
+        record: RunRecord,
     ) -> QueryResponse:
         """
         A cached answer may have been stored without an explanation (an
         ``explain: false`` request). Explaining it now costs one LLM call
         instead of two, and the cache entry is upgraded for next time.
         """
+        response = cached.response
         if not explain:
-            return cached.model_copy(update={"explanation": None})
-        if cached.explanation is not None:
-            return cached
-        result = QueryResult(rows=cached.result, truncated=cached.truncated)
+            return response.model_copy(update={"explanation": None})
+        if response.explanation is not None:
+            return response
+        if self.budget is not None:
+            self.budget.check(client_id)
+        result = QueryResult(rows=response.result, truncated=response.truncated)
         with tracer.start_as_current_span("query.explain"):
-            explained = self.llm.explain(question, cached.sql, result)
-        completed = cached.model_copy(update={"explanation": explained.text})
-        self.cache.set(key, completed.model_dump(mode="json"))
+            explained = self.llm.explain(question, response.sql, result)
+        record.usage += explained.usage
+        completed = response.model_copy(update={"explanation": explained.text})
+        self.cache.set(
+            key,
+            CachedAnswer(response=completed, base_sql=cached.base_sql).model_dump(
+                mode="json"
+            ),
+        )
         return completed

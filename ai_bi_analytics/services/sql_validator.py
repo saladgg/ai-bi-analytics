@@ -321,18 +321,50 @@ def validate_sql(
     return tree.sql(dialect=DIALECT, comments=False)
 
 
+_UNSET = object()
+
+
 class SQLGuard:
     """``validate_sql`` bound to a query scope's rules and the row cap."""
 
     def __init__(self, max_rows: int | None) -> None:
         self.max_rows = max_rows
 
-    def check(self, sql: str, scope: QueryScope) -> str:
-        """Returns the canonical SQL to execute; raises ``UnsafeSQLError``."""
+    def check(
+        self, sql: str, scope: QueryScope, *, max_rows: int | None | object = _UNSET
+    ) -> str:
+        """
+        Returns the canonical SQL to execute; raises ``UnsafeSQLError``.
+
+        Args:
+            max_rows: Row cap for this query (a page size); defaults to the
+                guard's. ``None`` returns the uncapped canonical query.
+        """
+        cap = self.max_rows if max_rows is _UNSET else max_rows
         return validate_sql(
             sql,
             allowed_tables=scope.tables,
             schema=scope.schema,
             redacted_columns=scope.redacted,
-            max_rows=self.max_rows,
+            max_rows=cap,  # type: ignore[arg-type]
         )
+
+    def page(self, base_sql: str, scope: QueryScope, *, limit: int, offset: int) -> str:
+        """
+        A later page of a paginated result (audit FEAT-4): the uncapped
+        canonical query, re-checked against the current scope, wrapped so
+        its own ORDER BY and LIMIT still apply. The outer ``LIMIT limit + 1``
+        detects whether another page follows.
+        """
+        canonical = sqlglot.parse_one(
+            self.check(base_sql, scope, max_rows=None), read=DIALECT
+        )
+        if not isinstance(canonical, exp.Query):  # pragma: no cover - guarded
+            raise UnsafeSQLError("Only SELECT statements are allowed.")
+        wrapped = (
+            sqlglot.select("*")
+            .from_(canonical.subquery("aibi_page"))
+            .limit(int(limit) + 1)
+            .offset(int(offset))
+        )
+        return wrapped.sql(dialect=DIALECT)

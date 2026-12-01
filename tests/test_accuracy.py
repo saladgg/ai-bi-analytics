@@ -122,7 +122,7 @@ def test_timeouts_are_not_retried(client, app, answers):
     timeout = OperationalError("SELECT", {}, SimpleNamespace(pgcode="57014"))
 
     class TimingOut:
-        def run(self, db, sql):
+        def run(self, db, sql, max_rows=None):
             raise timeout
 
     def pipeline_with_timeout(

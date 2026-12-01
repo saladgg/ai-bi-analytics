@@ -30,6 +30,14 @@ class QueryRequest(BaseModel):
         ),
         examples=["What are the top 3 products by revenue?"],
     )
+    limit: int | None = Field(
+        default=None,
+        ge=1,
+        description=(
+            "Page size (at most MAX_RESULT_ROWS, the default). When more rows "
+            "exist the response has a next_cursor; POST it to /api/query/next."
+        ),
+    )
     explain: bool = Field(
         default=True,
         description=(
@@ -51,6 +59,27 @@ class QueryRequest(BaseModel):
             raise ValueError(f"question must be at most {max_length} characters")
         return value
 
+    @field_validator("limit")
+    @classmethod
+    def limit_within_cap(cls, value: int | None) -> int | None:
+        cap = get_settings().max_result_rows
+        if value is not None and value > cap:
+            raise ValueError(f"limit must be at most {cap} (MAX_RESULT_ROWS)")
+        return value
+
+
+MAX_CURSOR_LENGTH = 16_384
+
+
+class PageRequest(BaseModel):
+    """The next page of an earlier answer."""
+
+    cursor: str = Field(
+        min_length=1,
+        max_length=MAX_CURSOR_LENGTH,
+        description="next_cursor from a previous response.",
+    )
+
 
 class QueryResponse(BaseModel):
     """
@@ -60,11 +89,15 @@ class QueryResponse(BaseModel):
         sql (str): The executed SQL (the guard's canonical form).
         result (list[dict]): Query result rows, at most MAX_RESULT_ROWS.
         row_count (int): Number of rows in ``result``.
-        truncated (bool): The query produced more rows than were returned.
+        truncated (bool): More rows exist than were returned (see
+            next_cursor).
         explanation (str | None): AI-generated explanation; null when the
             request set ``explain: false``.
         assumptions (list[str]): How the model interpreted ambiguous parts
             of the question; empty when nothing was ambiguous.
+        next_cursor (str | None): Fetches the next page (POST it to
+            /api/query/next); null on the last page. Valid for
+            CURSOR_TTL_SECONDS, for the client it was issued to.
     """
 
     sql: str
@@ -73,3 +106,4 @@ class QueryResponse(BaseModel):
     truncated: bool
     explanation: str | None
     assumptions: list[str] = Field(default_factory=list)
+    next_cursor: str | None = None

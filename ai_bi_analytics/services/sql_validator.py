@@ -34,6 +34,7 @@ if anything here is ever wrong.
 
 import re
 from collections.abc import Collection, Mapping
+from typing import Any
 
 import sqlglot
 from sqlglot import exp
@@ -128,13 +129,42 @@ def _is_blocked_function(name: str) -> bool:
     return name in BLOCKED_FUNCTIONS or name.startswith(BLOCKED_FUNCTION_PREFIXES)
 
 
-def _cte_names(tree: exp.Expression) -> set[str]:
-    return {cte.alias_or_name.lower() for cte in tree.find_all(exp.CTE)}
+def visible_cte_names(node: exp.Expression) -> set[str]:
+    """
+    The CTE names a table reference at ``node`` can resolve to, following
+    Postgres's scoping: in a ``WITH`` list a CTE sees only the CTEs before
+    it (with ``RECURSIVE``, all of them, itself included), and a query
+    body sees all of its own CTEs plus those of every enclosing query.
+
+    A name that merely *matches* some CTE elsewhere in the statement is
+    not enough: in ``WITH t AS (SELECT * FROM t) ...`` the inner ``t`` is
+    the real table ``t``.
+    """
+    visible: set[str] = set()
+    child: Any = node
+    parent: Any = node.parent
+    while parent is not None:
+        if isinstance(parent, exp.With) and isinstance(child, exp.CTE):
+            names = [cte.alias_or_name.lower() for cte in parent.expressions]
+            if parent.args.get("recursive"):
+                visible.update(names)
+            else:
+                visible.update(names[: parent.expressions.index(child)])
+        else:
+            # sqlglot names the arg "with_" (older releases: "with").
+            with_ = parent.args.get("with_") or parent.args.get("with")
+            if isinstance(with_, exp.With) and with_ is not child:
+                visible.update(cte.alias_or_name.lower() for cte in with_.expressions)
+        child, parent = parent, parent.parent
+    return visible
+
+
+def refers_to_cte(table: exp.Table) -> bool:
+    return not table.db and table.name.lower() in visible_cte_names(table)
 
 
 def _check_table(
     table: exp.Table,
-    cte_names: set[str],
     allowed_exact: set[str] | None,
     allowed_folded: set[str] | None,
     queryable_schema: str,
@@ -154,7 +184,7 @@ def _check_table(
     if schema not in ("", queryable_schema.lower()):
         raise UnsafeSQLError(f"Schema '{table.db}' is not queryable.")
 
-    if not schema and name.lower() in cte_names:
+    if refers_to_cte(table):
         return
 
     if allowed_exact is None or allowed_folded is None:
@@ -306,9 +336,8 @@ def validate_sql(
     allowed_folded = (
         {t.lower() for t in allowed_exact} if allowed_exact is not None else None
     )
-    cte_names = _cte_names(tree)
     for table in tree.find_all(exp.Table):
-        _check_table(table, cte_names, allowed_exact, allowed_folded, schema)
+        _check_table(table, allowed_exact, allowed_folded, schema)
 
     if redacted_columns:
         _check_redactions(tree, redacted_columns)

@@ -149,6 +149,38 @@ def test_unknown_tables_and_schemas_rejected(sql, match):
     reject(sql, match=match)
 
 
+@pytest.mark.parametrize(
+    "sql",
+    [
+        # A CTE doesn't see itself (without RECURSIVE): the inner `secrets`
+        # is the real table, which the allowlist must still catch.
+        "WITH secrets AS (SELECT * FROM secrets) SELECT * FROM secrets",
+        "WITH s AS (SELECT 1) , secrets AS (SELECT * FROM secrets) SELECT * FROM s",
+        # A CTE doesn't see the CTEs after it.
+        "WITH a AS (SELECT * FROM secrets), secrets AS (SELECT 1) SELECT * FROM a",
+        # A CTE defined in a subquery isn't visible outside it.
+        "SELECT * FROM (WITH secrets AS (SELECT 1) SELECT * FROM secrets) AS x "
+        "JOIN secrets ON true",
+    ],
+)
+def test_cte_names_cannot_shadow_tables_outside_their_scope(sql):
+    reject(sql, match="Unknown table 'secrets'")
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
+        "WITH a AS (SELECT * FROM products), b AS (SELECT * FROM a) SELECT * FROM b",
+        "WITH RECURSIVE t(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM t WHERE n < 5) "
+        "SELECT n FROM t",
+        "WITH x AS (SELECT * FROM products) "
+        "SELECT * FROM (SELECT * FROM x) AS y WHERE y.id IN (SELECT id FROM x)",
+    ],
+)
+def test_cte_references_in_scope_are_accepted(sql):
+    assert accept(sql)
+
+
 @pytest.mark.parametrize("sql", ["", "   ", "``` ```", "SELEC * FROM", "SELECT (("])
 def test_empty_or_unparseable_rejected(sql):
     reject(sql)

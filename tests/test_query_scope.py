@@ -265,7 +265,7 @@ def test_route_enforces_scope_end_to_end(client, fake_llm, settings, monkeypatch
     fake_llm.sql = "SELECT * FROM secret_table"
     monkeypatch.setattr(settings, "queryable_tables", ["products"])
 
-    response = client.post("/api/query", json={"question": "show secrets"})
+    response = client.post("/api/v1/query", json={"question": "show secrets"})
 
     assert response.status_code == 422
     assert "Unknown table 'secret_table'" in response.json()["detail"]

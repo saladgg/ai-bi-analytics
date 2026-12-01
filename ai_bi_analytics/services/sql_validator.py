@@ -34,6 +34,7 @@ if anything here is ever wrong.
 
 import re
 from collections.abc import Collection, Mapping
+from typing import Any
 
 import sqlglot
 from sqlglot import exp
@@ -128,13 +129,42 @@ def _is_blocked_function(name: str) -> bool:
     return name in BLOCKED_FUNCTIONS or name.startswith(BLOCKED_FUNCTION_PREFIXES)
 
 
-def _cte_names(tree: exp.Expression) -> set[str]:
-    return {cte.alias_or_name.lower() for cte in tree.find_all(exp.CTE)}
+def visible_cte_names(node: exp.Expression) -> set[str]:
+    """
+    The CTE names a table reference at ``node`` can resolve to, following
+    Postgres's scoping: in a ``WITH`` list a CTE sees only the CTEs before
+    it (with ``RECURSIVE``, all of them, itself included), and a query
+    body sees all of its own CTEs plus those of every enclosing query.
+
+    A name that merely *matches* some CTE elsewhere in the statement is
+    not enough: in ``WITH t AS (SELECT * FROM t) ...`` the inner ``t`` is
+    the real table ``t``.
+    """
+    visible: set[str] = set()
+    child: Any = node
+    parent: Any = node.parent
+    while parent is not None:
+        if isinstance(parent, exp.With) and isinstance(child, exp.CTE):
+            names = [cte.alias_or_name.lower() for cte in parent.expressions]
+            if parent.args.get("recursive"):
+                visible.update(names)
+            else:
+                visible.update(names[: parent.expressions.index(child)])
+        else:
+            # sqlglot names the arg "with_" (older releases: "with").
+            with_ = parent.args.get("with_") or parent.args.get("with")
+            if isinstance(with_, exp.With) and with_ is not child:
+                visible.update(cte.alias_or_name.lower() for cte in with_.expressions)
+        child, parent = parent, parent.parent
+    return visible
+
+
+def refers_to_cte(table: exp.Table) -> bool:
+    return not table.db and table.name.lower() in visible_cte_names(table)
 
 
 def _check_table(
     table: exp.Table,
-    cte_names: set[str],
     allowed_exact: set[str] | None,
     allowed_folded: set[str] | None,
     queryable_schema: str,
@@ -154,7 +184,7 @@ def _check_table(
     if schema not in ("", queryable_schema.lower()):
         raise UnsafeSQLError(f"Schema '{table.db}' is not queryable.")
 
-    if not schema and name.lower() in cte_names:
+    if refers_to_cte(table):
         return
 
     if allowed_exact is None or allowed_folded is None:
@@ -306,9 +336,8 @@ def validate_sql(
     allowed_folded = (
         {t.lower() for t in allowed_exact} if allowed_exact is not None else None
     )
-    cte_names = _cte_names(tree)
     for table in tree.find_all(exp.Table):
-        _check_table(table, cte_names, allowed_exact, allowed_folded, schema)
+        _check_table(table, allowed_exact, allowed_folded, schema)
 
     if redacted_columns:
         _check_redactions(tree, redacted_columns)
@@ -321,18 +350,89 @@ def validate_sql(
     return tree.sql(dialect=DIALECT, comments=False)
 
 
+_UNSET = object()
+
+
 class SQLGuard:
     """``validate_sql`` bound to a query scope's rules and the row cap."""
 
     def __init__(self, max_rows: int | None) -> None:
         self.max_rows = max_rows
 
-    def check(self, sql: str, scope: QueryScope) -> str:
-        """Returns the canonical SQL to execute; raises ``UnsafeSQLError``."""
+    def check(
+        self, sql: str, scope: QueryScope, *, max_rows: int | None | object = _UNSET
+    ) -> str:
+        """
+        Returns the canonical SQL to execute; raises ``UnsafeSQLError``.
+
+        Args:
+            max_rows: Row cap for this query (a page size); defaults to the
+                guard's. ``None`` returns the uncapped canonical query.
+        """
+        cap = self.max_rows if max_rows is _UNSET else max_rows
         return validate_sql(
             sql,
             allowed_tables=scope.tables,
             schema=scope.schema,
             redacted_columns=scope.redacted,
-            max_rows=self.max_rows,
+            max_rows=cap,  # type: ignore[arg-type]
         )
+
+    def page(self, base_sql: str, scope: QueryScope, *, limit: int, offset: int) -> str:
+        """
+        A later page of a paginated result (audit FEAT-4): the uncapped
+        canonical query, re-checked against the current scope, wrapped so
+        its own ORDER BY and LIMIT still apply. The outer ``LIMIT limit + 1``
+        detects whether another page follows.
+        """
+        canonical = sqlglot.parse_one(
+            self.check(base_sql, scope, max_rows=None), read=DIALECT
+        )
+        if not isinstance(canonical, exp.Query):  # pragma: no cover - guarded
+            raise UnsafeSQLError("Only SELECT statements are allowed.")
+        wrapped = (
+            sqlglot.select("*")
+            .from_(canonical.subquery("aibi_page"))
+            .limit(int(limit) + 1)
+            .offset(int(offset))
+        )
+        return wrapped.sql(dialect=DIALECT)
+
+
+def apply_row_filters(sql: str, row_filters: Mapping[str, str]) -> str:
+    """
+    Rewrites every reference to a row-filtered table into a filtered
+    subquery under the same name (audit FEAT-7):
+
+        FROM orders o  ->  FROM (SELECT * FROM orders WHERE <filter>) AS o
+
+    Applied to the guard's canonical SQL just before execution, so it
+    covers every reference: joins, subqueries, CTE bodies and set
+    operations. References that resolve to a CTE are left alone. Views are
+    not rewritten: keep views over filtered tables out of a filtered
+    client's tables (or use Postgres row-level security).
+
+    Args:
+        row_filters: lower-cased table name -> SQL condition.
+    """
+    if not row_filters:
+        return sql
+    tree = sqlglot.parse_one(sql, read=DIALECT)
+    if not isinstance(tree, exp.Expression):  # pragma: no cover - parse_one's type
+        raise UnsafeSQLError("SQL could not be parsed.")
+    for table in list(tree.find_all(exp.Table)):
+        if not isinstance(table.this, exp.Identifier):
+            continue
+        name = table.name.lower()
+        # Only a reference that really resolves to a CTE is skipped; a
+        # same-named table outside the CTE's scope is still filtered.
+        if name not in row_filters or refers_to_cte(table):
+            continue
+        source = exp.Table(this=table.this.copy(), db=table.args.get("db"))
+        filtered = (
+            exp.select("*")
+            .from_(source)
+            .where(sqlglot.condition(row_filters[name], dialect=DIALECT))
+        )
+        table.replace(filtered.subquery(table.alias_or_name))
+    return tree.sql(dialect=DIALECT, comments=False)

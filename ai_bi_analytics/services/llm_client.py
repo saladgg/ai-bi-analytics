@@ -32,10 +32,12 @@ from ai_bi_analytics.services.explanation import (
 from ai_bi_analytics.services.nl_to_sql import (
     SQL_GENERATION_RULES,
     SQL_RESPONSE_SCHEMA,
+    PreviousAttempt,
     build_sql_prompt,
     parse_sql_response,
 )
 from ai_bi_analytics.services.query_executor import QueryResult
+from ai_bi_analytics.services.semantic_context import SemanticContext
 
 logger = logging.getLogger(__name__)
 tracer = trace.get_tracer(__name__)
@@ -71,7 +73,10 @@ class Completion:
 
 
 class ChatProvider(Protocol):
-    name: str
+    @property
+    def name(self) -> str:
+        """Provider id, e.g. for the GenAI ``gen_ai.system`` attribute."""
+        ...  # pragma: no cover
 
     def complete(
         self,
@@ -261,10 +266,29 @@ class LLMClient:
         self.provider = provider
         self._cfg = cfg
 
-    def generate_sql(self, question: str, schema_description: str) -> GeneratedSQL:
+    def generate_sql(
+        self,
+        question: str,
+        schema_description: str,
+        *,
+        context: SemanticContext | None = None,
+        previous: PreviousAttempt | None = None,
+    ) -> GeneratedSQL:
+        """
+        Args:
+            context: Glossary and examples for the prompt (audit FEAT-3).
+            previous: The last failed attempt, for self-correction (FEAT-2).
+        """
+        context = context or SemanticContext()
         completion = self.provider.complete(
             system=SQL_GENERATION_RULES,
-            prompt=build_sql_prompt(question, schema_description),
+            prompt=build_sql_prompt(
+                question,
+                schema_description,
+                glossary=context.glossary_text,
+                examples=context.examples_text,
+                previous=previous,
+            ),
             model=self._cfg.llm_sql_model,
             max_tokens=self._cfg.llm_sql_max_tokens,
             response_format=SQL_RESPONSE_FORMAT,

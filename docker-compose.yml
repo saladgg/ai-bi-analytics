@@ -20,6 +20,8 @@ services:
     # for running the API on the host.
     environment:
       DATABASE_URL: postgresql+psycopg2://ai_bi_readonly:readonly_pwd@postgres:5432/ai_bi_db
+      # Query audit log, written as an INSERT-only role (audit FEAT-1).
+      AUDIT_DATABASE_URL: postgresql+psycopg2://ai_bi_audit_writer:audit_pwd@postgres:5432/ai_bi_db
       REDIS_URL: redis://:${REDIS_PASSWORD:-redis_dev_pwd}@redis:6379/0
     # Start only once Postgres and Redis accept connections, not merely
     # once their containers exist (audit OPS-3).
@@ -41,6 +43,10 @@ services:
       # example/initdb/10_readonly_role.sh). Dev-only credentials.
       APP_DB_READONLY_USER: ai_bi_readonly
       APP_DB_READONLY_PASSWORD: readonly_pwd
+      # INSERT-only role for the query audit log
+      # (example/initdb/20_audit_role.sh). Dev-only credentials.
+      APP_DB_AUDIT_USER: ai_bi_audit_writer
+      APP_DB_AUDIT_PASSWORD: audit_pwd
     ports:
       - "127.0.0.1:5433:5432" # host 5433 → container 5432
     volumes:
@@ -48,6 +54,8 @@ services:
       - ./example/initdb/10_readonly_role.sh:/docker-entrypoint-initdb.d/10_readonly_role.sh:ro
       # .sql.in so the entrypoint doesn't auto-run it without psql variables.
       - ./example/readonly_role.sql:/docker-entrypoint-initdb.d/readonly_role.sql.in:ro
+      - ./example/initdb/20_audit_role.sh:/docker-entrypoint-initdb.d/20_audit_role.sh:ro
+      - ./example/audit_role.sql:/docker-entrypoint-initdb.d/audit_role.sql.in:ro
     healthcheck:
       test: ["CMD", "pg_isready", "-U", "test_user", "-d", "ai_bi_db"]
       interval: 5s

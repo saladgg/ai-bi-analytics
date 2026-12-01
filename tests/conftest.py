@@ -16,6 +16,7 @@ from ai_bi_analytics.core.config import Settings, get_settings
 from ai_bi_analytics.core.security import Principal
 from ai_bi_analytics.main import create_app
 from ai_bi_analytics.resources import Resources
+from ai_bi_analytics.services.cursors import CursorSigner
 from ai_bi_analytics.services.llm_client import LLMClient
 from ai_bi_analytics.services.schema_loader import SchemaProvider
 from fastapi.testclient import TestClient
@@ -117,6 +118,7 @@ def resources(settings, fake_redis, fake_llm):
         redis=fake_redis,
         llm=LLMClient(fake_llm, settings),
         schema=SchemaProvider(settings),
+        cursors=CursorSigner(b"test-cursor-secret" * 2, 900),
     )
     app_engine.dispose()
 

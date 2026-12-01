@@ -11,6 +11,7 @@ directly or builds clients at import time.
 import os
 import re
 from functools import lru_cache
+from pathlib import Path
 from typing import Annotated, Literal
 
 from pydantic import (
@@ -134,6 +135,71 @@ class Settings(BaseSettings):
     schema_cache_ttl_seconds: int = Field(
         default=300, ge=0, alias="SCHEMA_CACHE_TTL_SECONDS"
     )
+    # Semantic context (audit FEAT-3). Text columns with at most this many
+    # distinct values have them listed in the prompt (0 disables).
+    schema_sample_values: int = Field(
+        default=10, ge=0, le=50, alias="SCHEMA_SAMPLE_VALUES"
+    )
+    # TOML file with a [glossary] and [[examples]] for the SQL prompt.
+    semantic_context_file: Path | None = Field(
+        default=None, alias="SEMANTIC_CONTEXT_FILE"
+    )
+    # Retries after the guard or the database rejects generated SQL, with
+    # the error fed back to the model (audit FEAT-2). 0 disables.
+    self_correction_attempts: int = Field(
+        default=1, ge=0, le=3, alias="SELF_CORRECTION_ATTEMPTS"
+    )
+
+    # Daily LLM token budgets (audit FEAT-9), reset at 00:00 UTC. 0 means
+    # unlimited. CLIENT_TOKEN_BUDGETS overrides the per-client default:
+    # "client_id:tokens,...".
+    client_daily_token_budget: int = Field(
+        default=0, ge=0, alias="CLIENT_DAILY_TOKEN_BUDGET"
+    )
+    client_token_budgets: Annotated[list[str], NoDecode] = Field(
+        default_factory=list, alias="CLIENT_TOKEN_BUDGETS"
+    )
+    global_daily_token_budget: int = Field(
+        default=0, ge=0, alias="GLOBAL_DAILY_TOKEN_BUDGET"
+    )
+
+    # Pagination cursors (audit FEAT-4) are signed with this key. Unset: a
+    # random key per process, so cursors don't survive a restart or work
+    # across replicas.
+    cursor_secret: SecretStr | None = Field(default=None, alias="CURSOR_SECRET")
+    cursor_ttl_seconds: int = Field(
+        default=900, ge=60, le=86_400, alias="CURSOR_TTL_SECONDS"
+    )
+
+    # Query audit log (audit FEAT-1): a separate, INSERT-only connection.
+    # Unset disables the audit log.
+    audit_database_url: str | None = Field(
+        default=None, alias="AUDIT_DATABASE_URL", repr=False
+    )
+    audit_schema: str = Field(default="audit", alias="AUDIT_SCHEMA")
+
+    # Per-client tables, redactions and row filters (audit FEAT-7); TOML.
+    access_policy_file: Path | None = Field(default=None, alias="ACCESS_POLICY_FILE")
+
+    # API hygiene (audit FEAT-6).
+    # Interactive docs (/docs, /redoc, /openapi.json): None means on in
+    # development only.
+    docs_enabled: bool | None = Field(default=None, alias="DOCS_ENABLED")
+    # Browser origins allowed to call the API (CORS). Empty: none.
+    cors_origins: Annotated[list[str], NoDecode] = Field(
+        default_factory=list, alias="CORS_ORIGINS"
+    )
+    max_request_bytes: int = Field(
+        default=65_536, ge=1_024, le=10_485_760, alias="MAX_REQUEST_BYTES"
+    )
+    # Strict-Transport-Security max-age; 0 sends no HSTS header.
+    hsts_max_age: int = Field(default=0, ge=0, alias="HSTS_MAX_AGE")
+
+    # EXPLAIN cost gate (audit FEAT-5, Postgres only). 0 disables a cap.
+    max_query_cost: float = Field(default=0, ge=0, alias="MAX_QUERY_COST")
+    max_query_rows_estimate: int = Field(
+        default=0, ge=0, alias="MAX_QUERY_ROWS_ESTIMATE"
+    )
 
     max_question_length: int = Field(
         default=500, ge=10, le=4000, alias="MAX_QUESTION_LENGTH"
@@ -170,7 +236,14 @@ class Settings(BaseSettings):
         extra="ignore",
     )
 
-    @field_validator("queryable_tables", "redacted_columns", "api_keys", mode="before")
+    @field_validator(
+        "queryable_tables",
+        "redacted_columns",
+        "api_keys",
+        "client_token_budgets",
+        "cors_origins",
+        mode="before",
+    )
     @classmethod
     def _split_comma_separated(cls, value: object) -> object:
         if isinstance(value, str):
@@ -210,17 +283,56 @@ class Settings(BaseSettings):
         return level
 
     @property
+    def effective_docs_enabled(self) -> bool:
+        if self.docs_enabled is not None:
+            return self.docs_enabled
+        return self.env == "development"
+
+    @field_validator("cors_origins")
+    @classmethod
+    def _origins_are_explicit(cls, value: list[str]) -> list[str]:
+        bad = [
+            o for o in value if o == "*" or not o.startswith(("http://", "https://"))
+        ]
+        if bad:
+            raise ValueError(
+                f"CORS_ORIGINS entries must be explicit http(s) origins, not {bad}"
+            )
+        return [o.rstrip("/") for o in value]
+
+    @property
     def effective_log_format(self) -> Literal["json", "text"]:
         if self.log_format is not None:
             return self.log_format
         return "text" if self.env == "development" else "json"
 
-    @field_validator("queryable_schema")
+    @field_validator("client_token_budgets")
+    @classmethod
+    def _budgets_well_formed(cls, value: list[str]) -> list[str]:
+        for entry in value:
+            client_id, sep, tokens = entry.partition(":")
+            if not sep or not client_id.strip() or not tokens.strip().isdigit():
+                raise ValueError(
+                    "CLIENT_TOKEN_BUDGETS entries must be 'client_id:tokens': "
+                    f"{entry!r}"
+                )
+        return value
+
+    @property
+    def token_budget_overrides(self) -> dict[str, int]:
+        return {
+            client_id.strip(): int(tokens)
+            for client_id, _, tokens in (
+                e.partition(":") for e in self.client_token_budgets
+            )
+        }
+
+    @field_validator("queryable_schema", "audit_schema")
     @classmethod
     def _schema_is_identifier(cls, value: str) -> str:
         # Interpolated into the connection's search_path option.
         if not _IDENTIFIER.match(value):
-            raise ValueError("QUERYABLE_SCHEMA must be a plain SQL identifier")
+            raise ValueError("Schema names must be plain SQL identifiers")
         return value
 
     @field_validator("queryable_tables")

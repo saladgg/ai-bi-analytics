@@ -17,7 +17,7 @@ def test_query_success(client, sample_products, fake_llm):
     Should successfully process a query end-to-end.
     """
     response = client.post(
-        "/api/query",
+        "/api/v1/query",
         json={"question": "show all products"},
         headers={"x-api-key": "test"},
     )
@@ -39,12 +39,12 @@ def test_query_cache_hit(client, sample_products, fake_llm):
     payload = {"question": "show all products"}
 
     first = client.post(
-        "/api/query",
+        "/api/v1/query",
         json=payload,
         headers={"x-api-key": "test"},
     )
     second = client.post(
-        "/api/query",
+        "/api/v1/query",
         json=payload,
         headers={"x-api-key": "test"},
     )
@@ -63,7 +63,7 @@ def test_query_invalid_sql_blocked(client, fake_llm):
     fake_llm.sql = "DROP TABLE products;"
 
     response = client.post(
-        "/api/query",
+        "/api/v1/query",
         json={"question": "delete everything"},
     )
 
@@ -86,7 +86,7 @@ def test_query_missing_api_key(raw_app, db_session):
 
     with TestClient(raw_app) as client:
         response = client.post(
-            "/api/query",
+            "/api/v1/query",
             json={"question": "show products"},
             headers={},  # explicitly empty
         )

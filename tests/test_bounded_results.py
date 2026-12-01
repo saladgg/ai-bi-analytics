@@ -173,7 +173,7 @@ def test_route_caps_rows_and_reports_truncation(
     fake_llm.sql = "SELECT name FROM products ORDER BY name"
     monkeypatch.setattr(settings, "max_result_rows", 2)
 
-    body = client.post("/api/query", json={"question": "all product names"}).json()
+    body = client.post("/api/v1/query", json={"question": "all product names"}).json()
 
     assert body["sql"] == "SELECT name FROM products ORDER BY name LIMIT 3"
     assert body["result"] == [{"name": "Laptop"}, {"name": "Phone"}]

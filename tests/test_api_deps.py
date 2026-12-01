@@ -209,7 +209,7 @@ def test_rate_limit_is_per_client(
         statuses = {
             name: [
                 client.post(
-                    "/api/query",
+                    "/api/v1/query",
                     json={"question": "show products"},
                     headers={"x-api-key": key},
                 ).status_code

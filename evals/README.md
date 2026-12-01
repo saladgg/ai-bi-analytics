@@ -1,0 +1,70 @@
+# Evaluation harness
+
+Golden questions against a seeded shop database, run through the real
+query pipeline and scored on the **rows returned**, not the SQL text
+(audit FEAT-8). It is how changes to prompts, models, the semantic
+context or self-correction are measured rather than guessed.
+
+| File | What it holds |
+|---|---|
+| [`golden.toml`](golden.toml) | The cases: a question, a reference query, and whether row order matters |
+| [`dataset.py`](dataset.py) | The shop schema (with `COMMENT`s) and its deterministic data |
+| [`context.toml`](context.toml) | The glossary and examples used as semantic context |
+| [`replay.toml`](replay.toml) | Recorded model answers for the deterministic run |
+| [`scoring.py`](scoring.py) | Result comparison |
+| [`run.py`](run.py) | The runner (`python -m evals.run --help`) |
+
+## Running it
+
+Both modes need a **writable** database in `EVAL_DATABASE_URL`. The data
+is (re)seeded on every run into schema `aibi_eval` on Postgres (or the
+main database on SQLite).
+
+```bash
+export EVAL_DATABASE_URL=postgresql+psycopg2://test_user:test_pwd@localhost:5433/ai_bi_db
+
+make eval-replay   # recorded answers: deterministic, free, must score 100%
+make eval          # the real model (OPENAI_API_KEY, LLM_SQL_MODEL); writes eval-report.json
+```
+
+- **CI** runs `make eval-replay` on every PR, against the Postgres service.
+  It checks the pipeline (guard, row cap, execution, self-correction) and
+  the scoring, not a model. Two recorded answers fail on the first try (an
+  unknown column, an out-of-scope table) and must be fixed by
+  self-correction.
+- **Nightly** ([`.github/workflows/eval.yaml`](../.github/workflows/eval.yaml))
+  runs `make eval` against the real model and uploads the report. It fails
+  below 80% accuracy (`EVAL_MIN_ACCURACY`), and skips until the repository
+  has an `OPENAI_API_KEY` secret.
+
+To measure what a feature is worth, run with it off and compare:
+
+```bash
+uv run python -m evals.run --provider live --self-correction-attempts 0   # without FEAT-2
+uv run python -m evals.run --provider live --no-semantic-context          # without FEAT-3
+uv run python -m evals.run --provider live --case revenue_by_country      # one case
+```
+
+## Scoring
+
+A case passes when the pipeline's rows match the reference query's:
+
+- values are normalised (numbers rounded to 2 decimals, dates as ISO
+  strings, strings stripped);
+- column names and order don't matter, and extra columns are tolerated
+  (`SELECT id, name` answers "which products?");
+- row order matters only for cases marked `ordered = true` (top-N
+  questions).
+
+## Adding a case
+
+1. Add a `[[cases]]` entry to `golden.toml`: an `id`, the `question`, a
+   portable reference `sql` (it also runs on SQLite in the unit tests, so
+   avoid dialect-specific functions), and `ordered = true` if order is part
+   of the answer.
+2. Add a recorded answer under `[answers]` in `replay.toml`. It doesn't
+   have to match the reference SQL, only its result.
+3. `make eval-replay` must still score 100%.
+
+If a question needs data the shop doesn't have, extend `dataset.py`; the
+reference queries recompute their expected rows on every run.

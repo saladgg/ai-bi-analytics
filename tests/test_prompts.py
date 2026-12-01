@@ -49,7 +49,7 @@ def test_question_at_limit_accepted_and_over_limit_rejected(settings, monkeypatc
 
 def test_oversized_question_is_422_and_never_reaches_llm(client, fake_llm, settings):
     response = client.post(
-        "/api/query", json={"question": "x" * (settings.max_question_length + 1)}
+        "/api/v1/query", json={"question": "x" * (settings.max_question_length + 1)}
     )
 
     assert response.status_code == 422

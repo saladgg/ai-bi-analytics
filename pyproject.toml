@@ -116,7 +116,7 @@ line-ending = "auto"
 [tool.mypy]
 plugins = "pydantic.mypy"
 python_version = "3.14"
-files = ["ai_bi_analytics", "tests", "frontend", "example"]
+files = ["ai_bi_analytics", "tests", "frontend", "example", "evals"]
 # The Streamlit app imports its siblings as top-level modules.
 mypy_path = ["frontend"]
 explicit_package_bases = true
@@ -131,6 +131,7 @@ disable_error_code = [
 # Running a subset of tests locally will trip it; pass --no-cov for that.
 addopts = """
     --cov=ai_bi_analytics
+    --cov=evals
     --cov-branch
     --cov-report=term-missing
     --cov-fail-under=100
@@ -145,7 +146,7 @@ markers = [
 
 [tool.coverage.run]
 branch = true
-source = ["ai_bi_analytics"]
+source = ["ai_bi_analytics", "evals"]
 
 [tool.coverage.report]
 fail_under = 100

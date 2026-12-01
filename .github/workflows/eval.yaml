@@ -1,0 +1,78 @@
+name: Nightly evaluation
+
+# The golden questions against the real model (audit FEAT-8), so a model,
+# prompt or schema-context change that hurts accuracy shows up within a
+# day. CI runs the same harness on recorded answers; this measures the
+# model. Skips cleanly until the OPENAI_API_KEY repository secret exists.
+on:
+  schedule:
+    - cron: "17 3 * * *"
+  workflow_dispatch:
+    inputs:
+      min_accuracy:
+        description: Fail below this accuracy (0-1)
+        default: "0.8"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: nightly-eval
+  cancel-in-progress: false
+
+jobs:
+  eval:
+    name: Golden questions (real model)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+
+    services:
+      postgres:
+        image: postgres:18
+        env:
+          POSTGRES_USER: eval_user
+          POSTGRES_PASSWORD: eval_pwd
+          POSTGRES_DB: ai_bi_eval
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd="pg_isready -U eval_user -d ai_bi_eval"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=10
+
+    env:
+      OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+      EVAL_DATABASE_URL: postgresql+psycopg2://eval_user:eval_pwd@localhost:5432/ai_bi_eval
+      EVAL_MIN_ACCURACY: ${{ inputs.min_accuracy || '0.8' }}
+
+    steps:
+      - name: Skip without an OpenAI key
+        if: env.OPENAI_API_KEY == ''
+        run: echo "::notice::OPENAI_API_KEY secret not set; nightly evaluation skipped."
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: env.OPENAI_API_KEY != ''
+
+      - uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78 # v7
+        if: env.OPENAI_API_KEY != ''
+        with:
+          version: "0.10.9"
+          enable-cache: true
+
+      - name: Install dependencies
+        if: env.OPENAI_API_KEY != ''
+        run: make install-dev
+
+      - name: Evaluate
+        if: env.OPENAI_API_KEY != ''
+        run: make eval
+
+      - name: Upload report
+        if: always() && env.OPENAI_API_KEY != ''
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: eval-report
+          path: eval-report.json
+          if-no-files-found: ignore
+          retention-days: 30

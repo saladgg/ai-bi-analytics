@@ -9,12 +9,10 @@ metric deltas from them.
 import json
 import logging
 import sys
-from collections import defaultdict
 
 import openai
 import pytest
 from ai_bi_analytics.core import telemetry
-from ai_bi_analytics.core.config import Settings
 from ai_bi_analytics.core.logging_config import JsonFormatter, build_logging_config
 from ai_bi_analytics.core.request_context import ContextLogFilter
 from ai_bi_analytics.core.telemetry import (
@@ -27,66 +25,28 @@ from ai_bi_analytics.core.telemetry import (
 from ai_bi_analytics.services.pipeline import question_log_fields
 from opentelemetry import trace
 from opentelemetry.sdk.metrics.export import InMemoryMetricReader
-from opentelemetry.sdk.trace.export.in_memory_span_exporter import (
-    InMemorySpanExporter,
-)
 from pydantic import ValidationError
 
 from tests.conftest import engine as test_engine
 from tests.fakes import fake_openai_provider
-
-SPANS = InMemorySpanExporter()
-READER = InMemoryMetricReader()
-
-
-def make_settings(**env) -> Settings:
-    return Settings(
-        _env_file=None, **{"API_KEY": "k", "DATABASE_URL": "sqlite://", **env}
-    )
+from tests.metric_helpers import (
+    SPANS,
+    finished_spans,
+    install_telemetry,
+    make_settings,
+    metric_total,
+)
 
 
 @pytest.fixture(scope="module", autouse=True)
 def telemetry_on():
-    assert setup_telemetry(
-        make_settings(OTEL_ENABLED="true"),
-        test_engine,
-        span_exporter=SPANS,
-        metric_reader=READER,
-    )
+    assert install_telemetry()
 
 
 @pytest.fixture(autouse=True)
 def clear_spans():
     flush_telemetry()
     SPANS.clear()
-
-
-def finished_spans():
-    flush_telemetry()
-    return SPANS.get_finished_spans()
-
-
-def metric_points() -> dict[str, list[tuple[dict, float]]]:
-    points: dict[str, list[tuple[dict, float]]] = defaultdict(list)
-    data = READER.get_metrics_data()
-    for resource_metrics in data.resource_metrics if data else []:
-        for scope in resource_metrics.scope_metrics:
-            for metric in scope.metrics:
-                for point in metric.data.data_points:
-                    # Counters have a value; histograms count observations.
-                    value = getattr(point, "value", None)
-                    if value is None:
-                        value = getattr(point, "count")  # noqa: B009
-                    points[metric.name].append((dict(point.attributes or {}), value))
-    return points
-
-
-def metric_total(name: str, **attrs) -> float:
-    return sum(
-        value
-        for point_attrs, value in metric_points().get(name, [])
-        if all(point_attrs.get(k) == v for k, v in attrs.items())
-    )
 
 
 # ---------------------------------------------------------------------------
@@ -207,11 +167,12 @@ STAGES = [
 
 def test_query_produces_request_and_stage_spans(client, sample_products):
     assert (
-        client.post("/api/query", json={"question": "show products"}).status_code == 200
+        client.post("/api/v1/query", json={"question": "show products"}).status_code
+        == 200
     )
 
     spans = {span.name: span for span in finished_spans()}
-    request = spans["POST /api/query"]
+    request = spans["POST /api/v1/query"]
     for stage in STAGES:
         assert spans[stage].parent.span_id == request.context.span_id, stage
     assert spans["query.execute"].attributes["aibi.query.rows"] == 3
@@ -311,7 +272,7 @@ def test_query_metrics_llm_then_cache(client, sample_products):
     rows = metric_total("aibi.query.rows")
 
     for _ in range(2):
-        client.post("/api/query", json={"question": "metrics question"})
+        client.post("/api/v1/query", json={"question": "metrics question"})
 
     assert (
         metric_total("aibi.queries", source="llm", client_id="test-client") - llm == 1
@@ -329,7 +290,7 @@ def test_truncation_metric(client, sample_products, settings, monkeypatch):
     monkeypatch.setattr(settings, "max_result_rows", 1)
     before = metric_total("aibi.query.truncated")
 
-    client.post("/api/query", json={"question": "truncate me"})
+    client.post("/api/v1/query", json={"question": "truncate me"})
 
     assert metric_total("aibi.query.truncated") - before == 1
 
@@ -338,7 +299,7 @@ def test_error_metric_by_code(client, fake_llm):
     fake_llm.sql = "DROP TABLE products"
     before = metric_total("aibi.errors", code="unsafe_sql")
 
-    assert client.post("/api/query", json={"question": "drop it"}).status_code == 422
+    assert client.post("/api/v1/query", json={"question": "drop it"}).status_code == 422
 
     assert metric_total("aibi.errors", code="unsafe_sql") - before == 1
 
@@ -363,7 +324,7 @@ def test_rate_limit_denial_metric(client, sample_products, settings):
     before = metric_total("aibi.rate_limit.denials")
 
     for _ in range(settings.rate_limit_requests + 1):
-        client.post("/api/query", json={"question": "again and again"})
+        client.post("/api/v1/query", json={"question": "again and again"})
 
     assert metric_total("aibi.rate_limit.denials") - before == 1
 

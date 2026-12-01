@@ -1,0 +1,137 @@
+# Golden questions for the evaluation harness (audit FEAT-8).
+#
+# Each case's `sql` is a reference query. The harness runs it to get the
+# expected rows, so a case passes when the pipeline returns the same rows
+# (values compared after rounding to 2 decimals; extra columns and column
+# order are tolerated), not when it writes the same SQL. Set
+# `ordered = true` when row order is part of the answer.
+#
+# Keep the reference SQL portable (it also runs on SQLite in the unit
+# tests): no dialect-specific date functions.
+
+[[cases]]
+id = "customer_count"
+question = "How many customers do we have?"
+sql = "SELECT COUNT(*) FROM customers"
+
+[[cases]]
+id = "categories"
+question = "Which product categories do we sell?"
+sql = "SELECT DISTINCT category FROM products"
+
+[[cases]]
+id = "orders_by_status"
+question = "How many orders are there in each status?"
+sql = "SELECT status, COUNT(*) FROM orders GROUP BY status"
+
+[[cases]]
+id = "top3_products_by_revenue"
+question = "What are the top 3 products by revenue?"
+ordered = true
+sql = """
+SELECT p.name, SUM(oi.quantity * oi.unit_price) AS revenue
+FROM order_items oi
+JOIN orders o ON o.id = oi.order_id
+JOIN products p ON p.id = oi.product_id
+WHERE o.status = 'completed'
+GROUP BY p.name
+ORDER BY revenue DESC
+LIMIT 3
+"""
+
+[[cases]]
+id = "revenue_by_country"
+question = "What is total revenue by country?"
+sql = """
+SELECT c.country, SUM(oi.quantity * oi.unit_price)
+FROM customers c
+JOIN orders o ON o.customer_id = c.id
+JOIN order_items oi ON oi.order_id = o.id
+WHERE o.status = 'completed'
+GROUP BY c.country
+"""
+
+[[cases]]
+id = "customers_without_orders"
+question = "Which customers have never placed an order?"
+sql = "SELECT name FROM customers WHERE id NOT IN (SELECT customer_id FROM orders)"
+
+[[cases]]
+id = "products_never_ordered"
+question = "Which products have never been ordered?"
+sql = "SELECT name FROM products WHERE id NOT IN (SELECT product_id FROM order_items)"
+
+[[cases]]
+id = "average_order_value"
+question = "What is the average value of a completed order?"
+sql = """
+SELECT AVG(total) FROM (
+  SELECT o.id, SUM(oi.quantity * oi.unit_price) AS total
+  FROM orders o JOIN order_items oi ON oi.order_id = o.id
+  WHERE o.status = 'completed'
+  GROUP BY o.id
+) AS order_totals
+"""
+
+[[cases]]
+id = "top_customer"
+question = "Which customer has spent the most?"
+ordered = true
+sql = """
+SELECT c.name, SUM(oi.quantity * oi.unit_price) AS spent
+FROM customers c
+JOIN orders o ON o.customer_id = c.id
+JOIN order_items oi ON oi.order_id = o.id
+WHERE o.status = 'completed'
+GROUP BY c.name
+ORDER BY spent DESC
+LIMIT 1
+"""
+
+[[cases]]
+id = "orders_in_q1"
+question = "How many orders were placed in the first quarter of 2025?"
+sql = "SELECT COUNT(*) FROM orders WHERE order_date >= '2025-01-01' AND order_date < '2025-04-01'"
+
+[[cases]]
+id = "electronics_revenue"
+question = "How much revenue did electronics bring in?"
+sql = """
+SELECT SUM(oi.quantity * oi.unit_price)
+FROM order_items oi
+JOIN orders o ON o.id = oi.order_id
+JOIN products p ON p.id = oi.product_id
+WHERE o.status = 'completed' AND p.category = 'Electronics'
+"""
+
+[[cases]]
+id = "units_sold_by_category"
+question = "How many units were sold in each category?"
+sql = """
+SELECT p.category, SUM(oi.quantity)
+FROM order_items oi
+JOIN orders o ON o.id = oi.order_id
+JOIN products p ON p.id = oi.product_id
+WHERE o.status = 'completed'
+GROUP BY p.category
+"""
+
+[[cases]]
+id = "enterprise_customers"
+question = "List our enterprise customers."
+sql = "SELECT name FROM customers WHERE segment = 'Enterprise'"
+
+[[cases]]
+id = "best_selling_product"
+question = "Which product sold the most units?"
+ordered = true
+sql = """
+SELECT p.name, SUM(oi.quantity) AS units
+FROM order_items oi
+JOIN orders o ON o.id = oi.order_id
+JOIN products p ON p.id = oi.product_id
+WHERE o.status = 'completed'
+GROUP BY p.name
+ORDER BY units DESC
+LIMIT 1
+"""

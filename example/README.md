@@ -10,10 +10,12 @@ during local development or demos.
 |------|---------|
 | [readonly_role.sql](readonly_role.sql) | Create/rotate the **read-only** role the API connects as. Works on any Postgres; run with `psql -v ... -f`. |
 | [initdb/10_readonly_role.sh](initdb/10_readonly_role.sh) | Runs `readonly_role.sql` automatically on first start of the compose Postgres. |
+| [audit_role.sql](audit_role.sql) | Create the `audit` schema, the `query_log` table and the **INSERT-only** role the API writes the query audit log as. Idempotent; run with `psql -v ... -f`. |
+| [initdb/20_audit_role.sh](initdb/20_audit_role.sh) | Runs `audit_role.sql` automatically on first start of the compose Postgres. |
 | [db_user_setup.py](db_user_setup.py) | Create the database, an owner role, and the read-only role on a **host-installed** Postgres (uses `sudo -u postgres psql`). |
 | [gen_test_table_data.py](gen_test_table_data.py) | Create a `products` table and populate it with ~1,000 rows of fake data via SQLAlchemy + Faker. |
 
-## Two roles, on purpose
+## Three roles, on purpose
 
 The API runs LLM-generated SQL, so it must never connect as a role that can
 write (audit SEC-2, see [`docs/todos/01_general_audit.md`](../docs/todos/01_general_audit.md)):
@@ -21,7 +23,11 @@ write (audit SEC-2, see [`docs/todos/01_general_audit.md`](../docs/todos/01_gene
 | Role | Used by | Can |
 |------|---------|-----|
 | owner (`test_user` in compose, `ai_bi_owner` on host) | seeding scripts, migrations | create and write tables |
-| `ai_bi_readonly` | the API (`DATABASE_URL`) | `SELECT` only; read-only transactions by default; 5 s statement timeout |
+| `ai_bi_readonly` | the API (`DATABASE_URL`) | `SELECT` only; read-only transactions by default; 5 s statement timeout. No access to the `audit` schema |
+| `ai_bi_audit_writer` | the API's audit log (`AUDIT_DATABASE_URL`) | `INSERT` into `audit.query_log`, nothing else: it can't read, change or delete what it wrote |
+
+Read the audit log as the owner, or grant a reporting role `SELECT` on
+`audit.query_log` (see the header of `audit_role.sql`).
 
 Outside `ENV=development` the API **refuses to start** if `DATABASE_URL`'s
 role is a superuser or can create roles/databases or bypass RLS.
@@ -31,7 +37,8 @@ role is a superuser or can create roles/databases or bypass RLS.
 - **Postgres in Docker (`make docker-up`)** → skip `db_user_setup.py`. The
   `postgres` service in [docker-compose.yml](../docker-compose.yml) creates
   `test_user` (owner), the `ai_bi_db` database and, on **first start with an
-  empty volume**, the `ai_bi_readonly` / `readonly_pwd` role. Point the API at
+  empty volume**, the `ai_bi_readonly` / `readonly_pwd` role and the `ai_bi_audit_writer` /
+  `audit_pwd` audit role. Point the API at
   `ai_bi_readonly` and run `gen_test_table_data.py` (which uses the owner).
 
   Already had a `postgres_data` volume before this change? The init script
@@ -42,6 +49,9 @@ role is a superuser or can create roles/databases or bypass RLS.
   docker exec -i ai_bi_postgres psql -U test_user -d ai_bi_db \
     -v ro_user=ai_bi_readonly -v ro_password=readonly_pwd \
     -v db_name=ai_bi_db -v owner_role=test_user < example/readonly_role.sql
+  docker exec -i ai_bi_postgres psql -U test_user -d ai_bi_db \
+    -v audit_user=ai_bi_audit_writer -v audit_password=audit_pwd \
+    -v db_name=ai_bi_db -v ro_user=ai_bi_readonly < example/audit_role.sql
   ```
 - **Postgres installed natively on your host** → run `db_user_setup.py` first
   to create the database and both roles, then `gen_test_table_data.py` with

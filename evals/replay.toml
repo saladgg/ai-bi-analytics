@@ -1,0 +1,76 @@
+# Recorded model answers for the deterministic CI run (`make eval-replay`).
+#
+# One list per golden case id: the answer to the first SQL-generation call,
+# then (if the first fails) the answer to the self-correction retry. They
+# exercise the real pipeline (guard, row cap, execution, scoring,
+# self-correction) without calling a model. Several deliberately differ
+# from the reference SQL in form (aliases, column order, extra columns,
+# CTEs) to check that scoring compares results, not text.
+
+[answers]
+customer_count = ["SELECT COUNT(id) AS customer_count FROM customers"]
+categories = ["SELECT category FROM products GROUP BY category ORDER BY category"]
+orders_by_status = ["SELECT COUNT(*) AS orders, status FROM orders GROUP BY status"]
+top3_products_by_revenue = ["""
+WITH revenue AS (
+  SELECT oi.product_id, SUM(oi.quantity * oi.unit_price) AS total
+  FROM order_items oi JOIN orders o ON o.id = oi.order_id
+  WHERE o.status = 'completed'
+  GROUP BY oi.product_id
+)
+SELECT p.id, p.name, r.total FROM revenue r JOIN products p ON p.id = r.product_id
+ORDER BY r.total DESC LIMIT 3
+"""]
+# First attempt uses a column that doesn't exist: the database error is fed
+# back and the retry fixes it (self-correction, FEAT-2).
+revenue_by_country = [
+  """SELECT c.region, SUM(oi.quantity * oi.unit_price) FROM customers c
+     JOIN orders o ON o.customer_id = c.id JOIN order_items oi ON oi.order_id = o.id
+     WHERE o.status = 'completed' GROUP BY c.region""",
+  """SELECT c.country, SUM(oi.quantity * oi.unit_price) AS revenue FROM customers c
+     JOIN orders o ON o.customer_id = c.id JOIN order_items oi ON oi.order_id = o.id
+     WHERE o.status = 'completed' GROUP BY c.country""",
+]
+customers_without_orders = ["""
+SELECT c.name FROM customers c LEFT JOIN orders o ON o.customer_id = c.id
+WHERE o.id IS NULL
+"""]
+products_never_ordered = ["""
+SELECT p.name, p.category FROM products p
+WHERE NOT EXISTS (SELECT 1 FROM order_items oi WHERE oi.product_id = p.id)
+"""]
+average_order_value = ["""
+WITH totals AS (
+  SELECT oi.order_id, SUM(oi.quantity * oi.unit_price) AS total
+  FROM order_items oi JOIN orders o ON o.id = oi.order_id
+  WHERE o.status = 'completed' GROUP BY oi.order_id
+)
+SELECT ROUND(AVG(total), 2) AS average_order_value FROM totals
+"""]
+top_customer = ["""
+SELECT c.name, SUM(oi.quantity * oi.unit_price) AS total_spent
+FROM customers c JOIN orders o ON o.customer_id = c.id
+JOIN order_items oi ON oi.order_id = o.id
+WHERE o.status = 'completed'
+GROUP BY c.id, c.name ORDER BY total_spent DESC LIMIT 1
+"""]
+orders_in_q1 = ["SELECT COUNT(*) FROM orders WHERE order_date BETWEEN '2025-01-01' AND '2025-03-31'"]
+# First attempt reads a table outside the scope: the guard's rejection is
+# fed back and the retry fixes it.
+electronics_revenue = [
+  "SELECT SUM(amount) FROM sales WHERE category = 'Electronics'",
+  """SELECT SUM(oi.quantity * oi.unit_price) AS revenue FROM order_items oi
+     JOIN orders o ON o.id = oi.order_id JOIN products p ON p.id = oi.product_id
+     WHERE o.status = 'completed' AND p.category = 'Electronics'""",
+]
+units_sold_by_category = ["""
+SELECT p.category, SUM(oi.quantity) AS units FROM products p
+JOIN order_items oi ON oi.product_id = p.id JOIN orders o ON o.id = oi.order_id
+WHERE o.status = 'completed' GROUP BY p.category ORDER BY units DESC
+"""]
+enterprise_customers = ["SELECT name, country FROM customers WHERE segment = 'Enterprise'"]
+best_selling_product = ["""
+SELECT p.name, SUM(oi.quantity) AS units_sold FROM order_items oi
+JOIN orders o ON o.id = oi.order_id JOIN products p ON p.id = oi.product_id
+WHERE o.status = 'completed' GROUP BY p.name ORDER BY units_sold DESC LIMIT 1
+"""]

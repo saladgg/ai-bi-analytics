@@ -109,7 +109,7 @@ def test_posts_to_the_route_without_a_trailing_slash(post):
 
     assert api.call_backend("q", explain=False) == {"sql": "SELECT 1"}
     url, kwargs = calls[0]
-    assert url == "http://api/api/query"
+    assert url == "http://api/api/v1/query"
     assert kwargs["json"] == {"question": "q", "explain": False}
     assert kwargs["headers"] == {"x-api-key": "k"}
 

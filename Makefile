@@ -22,6 +22,8 @@ help:
 	@echo "  make test           Run tests (fails under 100% line+branch coverage)"
 	@echo "  make audit          Audit dependencies for known vulnerabilities"
 	@echo "  make check          Everything CI checks: format-check, lint, audit, test"
+	@echo "  make eval-replay    Golden questions with recorded answers (needs EVAL_DATABASE_URL)"
+	@echo "  make eval           Golden questions against the real model (also OPENAI_API_KEY)"
 	@echo "  make hooks-install  Install pre-commit + pre-push hooks (once per clone)"
 	@echo "  make hooks-run      Run every hook (both stages) on all files"
 	@echo "  make docker-build   Build Docker image"
@@ -67,7 +69,7 @@ update:
 
 SOURCE = ai_bi_analytics
 # Everything ruff formats and lints (mypy's file list is in pyproject.toml).
-LINT_PATHS = ai_bi_analytics tests frontend example
+LINT_PATHS = ai_bi_analytics tests frontend example evals
 
 .PHONY: api-key
 api-key:
@@ -92,6 +94,18 @@ test:
 
 # What CI's test job runs, in the same order.
 check: format-check lint audit test
+
+# Evaluation harness (evals/README.md). EVAL_DATABASE_URL must be a
+# writable database; the shop data is seeded into schema aibi_eval.
+EVAL_MIN_ACCURACY ?= 0.8
+
+.PHONY: eval-replay eval
+eval-replay:
+	uv run python -m evals.run --provider replay --min-accuracy 1.0
+
+eval:
+	uv run python -m evals.run --provider live --min-accuracy $(EVAL_MIN_ACCURACY) \
+		--report eval-report.json
 
 .PHONY: hooks-install hooks-run
 hooks-install:
@@ -176,4 +190,4 @@ clean:
 		-o -name ".ruff_cache" -o -name ".mypy_cache" -o -name "htmlcov" \
 		-o -name "*.egg-info" \) -exec rm -rf {} +
 	find . -path ./.venv -prune -o -type f -name "*.py[co]" -delete
-	rm -rf .coverage coverage.xml dist build test.db
+	rm -rf .coverage coverage.xml dist build test.db eval-report.json

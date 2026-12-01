@@ -5,33 +5,35 @@ IDs match that file; evidence, file:line references and rationale live
 there. Ship order is phase order. Items within a phase are independent
 unless a dependency is noted.
 
-> **Status (2026-11-28):** **Phases 0–3 shipped.** Phase 0 was released
-> as v1.0.1, Phase 1 as v1.1.0 and Phase 2 as v1.2.0, all through the
-> CI-gated pipeline. Phase 3 (architecture, performance, code quality) is
-> on `feat/phase3-architecture`:
-> - ARCH-2: every tunable is in `Settings`; the engine, Redis and LLM
->   clients are built in the lifespan and closed on shutdown;
-> - ARCH-1: a `QueryPipeline` service assembled through `Depends`; tests
->   use `create_app(settings, resources_factory=…)` and
->   `dependency_overrides`, with no import-path patching left;
-> - ARCH-3 and PERF-2: a provider registry, structured SQL output
->   (`assumptions` reach the client), a model and token cap per task, one
->   SDK client per process with a timeout and retries, and an `explain`
->   flag;
-> - PERF-1: an in-process schema cache, with a fingerprint in the response
->   cache key;
-> - CQ-2, CQ-3, DX-1: the Streamlit demo no longer crashes, mypy runs
->   without its disabled checks, and the Makefile no longer lists phantom
->   targets.
+> **Status (2026-12-01):** **Phases 0–3 shipped** (v1.0.1, v1.1.0,
+> v1.2.0, v1.3.0). Phase 4 ships as two PRs, by decision: 4a (accuracy)
+> and 4b (controls). Phase 5 follows as one PR.
 >
-> The concurrency decision (stay synchronous, size the threadpool) is
-> written up in [`docs/architecture.md`](../architecture.md). The
-> `feat` commits make the next release minor (1.3.0).
+> Phase 4a is on `feat/phase4a-accuracy`:
+> - FEAT-8: an evaluation harness. 14 golden questions on a seeded shop,
+>   scored on results. CI runs them on recorded answers (must be 100%); a
+>   nightly workflow runs the real model and skips until an
+>   `OPENAI_API_KEY` secret exists.
+> - FEAT-2: one bounded self-correction retry on guard rejections and
+>   query errors.
+> - FEAT-3: comments, foreign keys and low-cardinality values in the
+>   schema text, plus an optional glossary and examples file.
 >
+> Phases 4 and 5 ship together on `feat/phase5-platform`, as separate
+> commits in one PR (by decision):
+> - **4a:** FEAT-8, FEAT-2, FEAT-3 (accuracy);
+> - **4b:** FEAT-1, FEAT-9, FEAT-4, FEAT-5 (controls);
+> - **5:** FEAT-6 (API hygiene), FEAT-7 (per-client scoping).
+>
+> Also in that PR, a post-audit security fix: the SQL guard treated any
+> table named like *some* CTE as that CTE. With Postgres's scoping,
+> `WITH t AS (SELECT * FROM t) ...` reads the real `t`, so a
+> non-allowlisted table was reachable (SEC-7 bypass, verified on
+> Postgres 18). CTE references now resolve with Postgres's rules.
+>
+> **The backlog is complete.**
 > **Open decisions:** the broken v1.0.0 release assets (PKG-1) and
 > bumping uv in both repos (OPS-4).
-> **Next:** Phase 4 (capabilities), starting with FEAT-8 (evaluation
-> harness), so FEAT-2 and FEAT-3 can be measured.
 
 ---
 
@@ -412,29 +414,147 @@ Postgres 18, at 100% line and branch coverage.
 > Accuracy-first ordering. FEAT-2 and FEAT-3 move answer quality the
 > most; FEAT-8 is how you prove it.
 
-- [ ] **FEAT-8 — Evaluation harness** (build first so FEAT-2/3 are
-  measurable): a golden question set against the seed DB, comparing
-  result fingerprints rather than SQL text; deterministic with a mocked LLM
-  in CI and real-model nightly.
-- [ ] **FEAT-2 — Self-correction loop:** one bounded retry feeding the
-  validator or DB error back to the model.
-- [ ] **FEAT-3 — Semantic context:** `COMMENT ON` descriptions, FKs,
-  low-cardinality sample values, a glossary, few-shot examples.
-- [ ] **FEAT-1 — Query audit log** (separate writable store; the app's
-  query role stays read-only).
-- [ ] **FEAT-9 — Spend controls:** per-client token/cost budgets from
-  `usage`, and a global circuit breaker.
-- [ ] **FEAT-4 — Pagination** (`limit`/`cursor`) on top of SEC-5.
-- [ ] **FEAT-5 — `EXPLAIN` cost gate.**
+- [x] **FEAT-8 — Evaluation harness.** — *feat(evals): …*
+  - [x] [`evals/`](../../evals/README.md):
+    - a seeded shop (customers, products, orders, order lines, with
+      `COMMENT`s);
+    - 14 golden questions with portable reference SQL;
+    - scoring on results: values normalised; column names, order and
+      extra columns tolerated; row order only for `ordered` cases.
+  - [x] **Deterministic CI run:** `make eval-replay` uses recorded answers
+    (`replay.toml`) on the Postgres service and must score 100%. Two
+    recorded answers fail first and must be fixed by self-correction.
+    Unit tests run it on SQLite. `evals/` is under the 100% coverage gate.
+  - [x] **Nightly real-model run:** `.github/workflows/eval.yaml` runs
+    `make eval` (fails below 0.8) and uploads `eval-report.json`. It
+    skips with a notice until the `OPENAI_API_KEY` secret exists.
+  - [x] `--self-correction-attempts 0` / `--no-semantic-context` measure
+    FEAT-2 and FEAT-3. With recorded answers and no self-correction the
+    score drops to 12/14.
+- [x] **FEAT-2 — Self-correction loop.** — *feat(llm): …*
+  - [x] `SELF_CORRECTION_ATTEMPTS` (default 1, 0 disables). Guard
+    rejections and database errors that map to `query_failed` are fed back
+    as `<previous_sql>`/`<error>`, with the database's own message
+    (bounded; never sent to the client).
+  - [x] Never retried: timeouts, outages, and read-only refusals (those
+    mean the guard was bypassed).
+  - [x] `aibi.query.corrections{outcome}` metric; `attempts` in the query
+    log; token usage summed across attempts.
+- [x] **FEAT-3 — Semantic context.** — *feat(llm): …*
+  - [x] **Schema notes:** table and column comments; foreign keys between
+    in-scope tables (skipped if either side is redacted); distinct values
+    of text columns with at most `SCHEMA_SAMPLE_VALUES` (default 10) of
+    them.
+  - [x] **Sampling** runs on its own short-lived read-only connection
+    while the scope is rebuilt (once per TTL). Unreadable columns are
+    skipped. Redacted columns are never sampled.
+  - [x] **Context file:** `SEMANTIC_CONTEXT_FILE` (TOML) holds a glossary
+    and up to 20 examples. Each example must pass the guard at startup,
+    and a bad file fails the boot.
+  - [x] **Cache key:** everything above is in the scope fingerprint or the
+    context fingerprint.
+  - [x] *Deviation:* sampled values reach the LLM provider. They are
+    documented as such, and on by default because filters on exact values
+    are the most common miss. Redact or set `SCHEMA_SAMPLE_VALUES=0` for
+    sensitive columns.
+- [x] **FEAT-1 — Query audit log.** — *feat(controls): …*
+  - [x] **Contents:** one row per `/api/query` and `/api/query/next`
+    request that reached the pipeline, including failures (the outcome
+    is the client-visible error code) and cache hits. Each row records:
+    - endpoint, source (`llm`, `cache` or `page`) and outcome;
+    - who asked, and a hash and length of the question (the text only
+      with `LOG_QUESTIONS`);
+    - the SQL that ran, attempts, rows and truncation;
+    - latency, tokens and the SQL model.
+  - [x] **Storage:** `example/audit_role.sql` (idempotent) creates
+    `audit.query_log` and an INSERT-only role. The table uses
+    `GENERATED ALWAYS` identity, and inserts skip `RETURNING`, so no
+    SELECT or sequence privilege is needed. The query role is explicitly
+    refused the schema. Compose runs the script on first start, and CI runs
+    it and proves the role can do nothing but INSERT.
+  - [x] **Failure mode:** a failed write is logged and counted
+    (`aibi.audit.failures`) but doesn't fail the request. Outside
+    development, a missing `AUDIT_DATABASE_URL` is warned about at
+    startup.
+  - [x] *Deviation:* requests refused before the pipeline (401, 429 from
+    the rate limiter) aren't audited; they're in the access log.
+- [x] **FEAT-9 — Spend controls.** — *feat(controls): …*
+  - [x] **Budgets:** `CLIENT_DAILY_TOKEN_BUDGET` (+
+    `CLIENT_TOKEN_BUDGETS` overrides) and `GLOBAL_DAILY_TOKEN_BUDGET`
+    (the circuit breaker). They are Redis counters per UTC day with a
+    two-day expiry, shared by all replicas.
+  - [x] **When checked:** before the first LLM call (including explaining
+    a cached answer). Cache hits and pages are free. Over budget returns
+    `429 budget_exceeded` with `Retry-After` to midnight UTC.
+  - [x] **Recording:** tokens are recorded even for failed requests.
+    Recording never fails a request. The check follows
+    `RATE_LIMIT_FAIL_OPEN` when Redis is down.
+  - [x] *Deviation:* budgets are in tokens, not currency (prices vary by
+    model and change).
+- [x] **FEAT-4 — Pagination.** — *feat(controls): …*
+  - [x] **API:** `limit` (page size, at most `MAX_RESULT_ROWS`) on the
+    request, `next_cursor` on the response, and `POST /api/query/next`
+    with the cursor.
+  - [x] **Cursor:** an HMAC-signed token (`CURSOR_SECRET`, 32+ chars)
+    carrying the guard's uncapped canonical SQL, offset, page size, client
+    and scope fingerprint. It expires after `CURSOR_TTL_SECONDS`.
+    Tampered, foreign, expired or stale (schema changed) cursors get
+    `422 invalid_cursor`.
+  - [x] **Pages:** each page re-checks the SQL with the guard and runs it
+    wrapped (`LIMIT n+1 OFFSET m`, built from the AST), with no LLM call.
+    A query's own ORDER BY and LIMIT still apply.
+  - [x] **Caching:** cached answers store the uncapped SQL, and each
+    client gets a fresh cursor on a hit.
+- [x] **FEAT-5 — `EXPLAIN` cost gate.** — *feat(controls): …*
+  - [x] `MAX_QUERY_COST` / `MAX_QUERY_ROWS_ESTIMATE` (0 disables). On
+    Postgres, `EXPLAIN (FORMAT JSON)` runs inside the READ ONLY
+    transaction before the query. Over a cap returns
+    `422 query_too_expensive`, naming the estimate, and that is fed back to
+    self-correction.
+  - [x] `aibi.query.cost_rejections` metric. Proven on Postgres with real
+    plans.
+  - [x] *Deviation:* off by default; costs are specific to each database,
+    so the right caps come from calibrating against its own queries.
 
-## Phase 5 — Platform hygiene and multi-client 🟢
+## Phase 5 — Platform hygiene and multi-client 🟢 ✅
 
-- [ ] **FEAT-6 — API hygiene:** `/api/v1` prefix, `/docs` off or protected
-  in prod, explicit CORS, security headers, a request body size limit,
-  error schemas in OpenAPI.
-- [ ] **FEAT-7 — Per-client scoping / RBAC:** client → allowed
-  tables/schemas/row filters; cache keys scoped per client (depends on
-  SEC-8 identity and SEC-7 allowlists).
+- [x] **FEAT-6 — API hygiene.** — *feat(api): versioned /api/v1, …*
+  - [x] **Versioning:** `/api/v1/query` and `/api/v1/query/next`. The
+    `/api` paths still work, but are out of the schema and answer with
+    `Deprecation` + `Link`, on errors too. Health stays unversioned.
+  - [x] **Docs:** `/docs`, `/redoc` and `/openapi.json` are on in
+    development only (`DOCS_ENABLED`).
+  - [x] **CORS:** off unless `CORS_ORIGINS` lists explicit http(s)
+    origins (wildcards refused). No credentials.
+  - [x] **Security headers:**
+    - nosniff, `X-Frame-Options: DENY`, no-referrer, and a deny-all CSP
+      (except the docs);
+    - `Cache-Control: no-store` on `/api`;
+    - opt-in HSTS;
+    - outermost, so the JSON 500 carries them too.
+  - [x] **Body size:** `MAX_REQUEST_BYTES` returns 413 from
+    Content-Length, or mid-stream for chunked bodies. The limit signal is a
+    BaseException because FastAPI turns Exceptions raised while reading
+    the body into a 400.
+  - [x] **One error shape everywhere** (`detail`, `code`,
+    `request_id`): HTTP errors get stable codes (`unauthorized`,
+    `rate_limited`, …), validation errors get `invalid_request` plus
+    `errors`, and `ErrorResponse` is documented in OpenAPI.
+- [x] **FEAT-7 — Per-client scoping.** — *feat(access): …*
+  - [x] **Policy file:** `ACCESS_POLICY_FILE` (TOML;
+    `example/access_policy.toml`) sets per-client and `[default]` tables,
+    extra redactions and row filters. Filters must be plain conditions (no
+    subqueries, tables, aggregates or windows) and pass the guard, and
+    they're validated at startup.
+  - [x] **Narrowing:** the client's scope (cached) drives the prompt, the
+    guard, the cache key and the cursor fingerprint. Sampled values are
+    dropped for filtered tables, and FKs and comments are pruned.
+  - [x] **Row filters:** every table reference in the checked SQL is
+    rewritten to a filtered subquery, with CTE scoping per Postgres. Pages
+    are filtered too. Proven on Postgres, including a shadowing CTE and a
+    self-join.
+  - [x] *Deviation:* views over filtered tables are not rewritten; the
+    docs say to keep them out of that client's tables, or use RLS.
 
 ---
 

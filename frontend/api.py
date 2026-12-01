@@ -52,7 +52,7 @@ def call_backend(question: str, *, explain: bool = True) -> dict:
         raise ApiError("Set API_KEY (a client key from API_KEYS) for the demo UI.")
     try:
         response = requests.post(
-            f"{API_BASE_URL}/api/query",
+            f"{API_BASE_URL}/api/v1/query",
             json={"question": question, "explain": explain},
             headers={"x-api-key": API_KEY},
             timeout=TIMEOUT_SECONDS,

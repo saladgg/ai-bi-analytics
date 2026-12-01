@@ -31,6 +31,26 @@ cache_lookups = _meter.create_counter(
     "aibi.cache.lookups",
     description="Response cache lookups, by result (hit, miss or error).",
 )
+budget_denials = _meter.create_counter(
+    "aibi.budget.denials",
+    description="Requests refused by a daily token budget, by scope.",
+)
+budget_record_failures = _meter.create_counter(
+    "aibi.budget.record_failures",
+    description="Token spend that couldn't be recorded (Redis errors).",
+)
+audit_failures = _meter.create_counter(
+    "aibi.audit.failures",
+    description="Audit log entries that couldn't be written.",
+)
+query_cost_rejections = _meter.create_counter(
+    "aibi.query.cost_rejections",
+    description="Queries refused by the EXPLAIN cost gate.",
+)
+query_corrections = _meter.create_counter(
+    "aibi.query.corrections",
+    description="Self-correction retries, by outcome (fixed or failed).",
+)
 schema_cache_lookups = _meter.create_counter(
     "aibi.schema_cache.lookups",
     description="Query-scope cache lookups, by result (hit or miss).",

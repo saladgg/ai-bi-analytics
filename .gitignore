@@ -47,3 +47,6 @@ dist/
 app/gen_test_table_data.py
 todos.md
 test.db
+
+# Evaluation harness report (make eval)
+eval-report.json

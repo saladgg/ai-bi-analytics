@@ -23,11 +23,16 @@ from ai_bi_analytics.core.security import (
     parse_api_key_entry,
 )
 from ai_bi_analytics.resources import Resources
+from ai_bi_analytics.services.access_policy import AccessPolicy
+from ai_bi_analytics.services.audit import AuditLog
+from ai_bi_analytics.services.budget import SpendBudget
 from ai_bi_analytics.services.cache import ResultCache
+from ai_bi_analytics.services.cursors import CursorSigner
 from ai_bi_analytics.services.llm_client import LLMClient
 from ai_bi_analytics.services.pipeline import QueryPipeline
-from ai_bi_analytics.services.query_executor import QueryExecutor
+from ai_bi_analytics.services.query_executor import CostLimits, QueryExecutor
 from ai_bi_analytics.services.schema_loader import SchemaProvider
+from ai_bi_analytics.services.semantic_context import SemanticContext
 from ai_bi_analytics.services.sql_validator import SQLGuard
 
 api_key_header = APIKeyHeader(
@@ -68,6 +73,35 @@ def get_schema_provider(
     return resources.schema
 
 
+def get_semantic_context(
+    resources: Resources = Depends(get_resources),
+) -> SemanticContext:
+    return resources.context
+
+
+def get_audit_log(resources: Resources = Depends(get_resources)) -> AuditLog | None:
+    return resources.audit
+
+
+def get_cursor_signer(
+    resources: Resources = Depends(get_resources),
+) -> CursorSigner | None:
+    return resources.cursors
+
+
+def get_access_policy(
+    resources: Resources = Depends(get_resources),
+) -> AccessPolicy | None:
+    return resources.access
+
+
+def get_spend_budget(
+    client: redis.Redis = Depends(get_redis),
+    cfg: Settings = Depends(get_app_settings),
+) -> SpendBudget:
+    return SpendBudget(client, cfg)
+
+
 def get_result_cache(
     client: redis.Redis = Depends(get_redis),
     cfg: Settings = Depends(get_app_settings),
@@ -80,14 +114,25 @@ def get_query_pipeline(
     llm: LLMClient = Depends(get_llm),
     schema: SchemaProvider = Depends(get_schema_provider),
     cache: ResultCache = Depends(get_result_cache),
+    context: SemanticContext = Depends(get_semantic_context),
+    budget: SpendBudget = Depends(get_spend_budget),
+    cursors: CursorSigner | None = Depends(get_cursor_signer),
+    access: AccessPolicy | None = Depends(get_access_policy),
 ) -> QueryPipeline:
     return QueryPipeline(
         cfg=cfg,
         llm=llm,
         schema=schema,
         guard=SQLGuard(cfg.max_result_rows),
-        executor=QueryExecutor(cfg.max_result_rows),
+        executor=QueryExecutor(
+            cfg.max_result_rows,
+            CostLimits(cfg.max_query_cost, cfg.max_query_rows_estimate),
+        ),
         cache=cache,
+        context=context,
+        budget=budget,
+        cursors=cursors,
+        access=access,
     )
 
 

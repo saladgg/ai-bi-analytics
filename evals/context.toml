@@ -1,0 +1,11 @@
+# Semantic context for the evaluation database (audit FEAT-3); the same
+# format as SEMANTIC_CONTEXT_FILE in production.
+
+[glossary]
+revenue = "Sum of order_items.quantity * order_items.unit_price over orders with status 'completed'. Cancelled and pending orders never count."
+sales = "Same as revenue unless the question asks for units or order counts."
+"units sold" = "Sum of order_items.quantity over completed orders."
+
+[[examples]]
+question = "How many completed orders did Kenyan customers place?"
+sql = "SELECT COUNT(*) FROM orders o JOIN customers c ON c.id = o.customer_id WHERE c.country = 'Kenya' AND o.status = 'completed'"

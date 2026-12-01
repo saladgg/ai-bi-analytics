@@ -10,16 +10,24 @@ from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 
 from anyio import to_thread
-from fastapi import FastAPI, Request
+from fastapi import Depends, FastAPI, Request, Response
+from fastapi.encoders import jsonable_encoder
+from fastapi.exceptions import RequestValidationError
+from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from opentelemetry.instrumentation.fastapi import FastAPIInstrumentor
 from redis.exceptions import RedisError
 from sqlalchemy.exc import DBAPIError
+from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from ai_bi_analytics.api.routes import health, query
 from ai_bi_analytics.core import metrics
 from ai_bi_analytics.core.config import Settings, get_settings
 from ai_bi_analytics.core.errors import AppError, DependencyUnavailableError
+from ai_bi_analytics.core.http_hygiene import (
+    BodySizeLimitMiddleware,
+    SecurityHeadersMiddleware,
+)
 from ai_bi_analytics.core.logging_config import setup_logging
 from ai_bi_analytics.core.request_context import RequestIdMiddleware, error_body
 from ai_bi_analytics.core.startup_checks import run_startup_checks
@@ -76,6 +84,7 @@ def create_app(
     cfg = cfg or get_settings()
     setup_logging(cfg)
 
+    docs = cfg.effective_docs_enabled
     app = FastAPI(
         title="AI-Powered Business Intelligence Backend",
         description=(
@@ -85,6 +94,11 @@ def create_app(
         ),
         version=SERVICE_VERSION,
         lifespan=lifespan,
+        # Off outside development unless DOCS_ENABLED=true (audit FEAT-6):
+        # the schema maps the whole API surface for anyone who asks.
+        docs_url="/docs" if docs else None,
+        redoc_url="/redoc" if docs else None,
+        openapi_url="/openapi.json" if docs else None,
     )
     app.state.settings = cfg
     app.state.resources_factory = resources_factory
@@ -92,25 +106,86 @@ def create_app(
     # Health probes run every few seconds; tracing them is noise.
     FastAPIInstrumentor.instrument_app(app, excluded_urls="api/health")
     register_exception_handlers(app)
-    # Outermost: also turns unhandled exceptions into a JSON 500 with the
-    # request id, instead of leaking or returning plain text.
+    # Innermost first; the last one added is the outermost.
+    app.add_middleware(BodySizeLimitMiddleware, max_bytes=cfg.max_request_bytes)
+    if cfg.cors_origins:
+        # Explicit origins only, no credentials: the API key is a header,
+        # not a cookie (audit FEAT-6).
+        app.add_middleware(
+            CORSMiddleware,
+            allow_origins=cfg.cors_origins,
+            allow_methods=["GET", "POST"],
+            allow_headers=["content-type", "x-api-key", "x-request-id"],
+            expose_headers=[
+                "x-request-id",
+                "x-ratelimit-limit",
+                "x-ratelimit-remaining",
+                "retry-after",
+            ],
+            max_age=600,
+        )
+    # Turns unhandled exceptions into a JSON 500 with the request id,
+    # instead of leaking or returning plain text.
     app.add_middleware(RequestIdMiddleware)
+    # Outermost, so even that 500 carries the security headers.
+    app.add_middleware(SecurityHeadersMiddleware, hsts_max_age=cfg.hsts_max_age)
 
-    app.include_router(query.router, prefix="/api")
+    app.include_router(query.router, prefix=API_V1)
+    # The unversioned paths keep working for existing clients, marked
+    # deprecated and left out of the schema (audit FEAT-6).
+    app.include_router(
+        query.router,
+        prefix="/api",
+        include_in_schema=False,
+        dependencies=[Depends(mark_deprecated)],
+    )
+    # Health stays unversioned: probes and load balancers point at it.
     app.include_router(health.router, prefix="/api")
 
     return app
 
 
+API_V1 = "/api/v1"
+
+
+def mark_deprecated(request: Request, response: Response) -> None:
+    """Headers on the legacy /api/query paths pointing at /api/v1."""
+    successor = API_V1 + request.url.path.removeprefix("/api")
+    response.headers["Deprecation"] = "true"
+    response.headers["Link"] = f'<{successor}>; rel="successor-version"'
+    request.state.deprecation_headers = {
+        "Deprecation": "true",
+        "Link": response.headers["Link"],
+    }
+
+
 def _app_error_response(exc: AppError, request: Request) -> JSONResponse:
     metrics.errors.add(1, {"code": exc.code})
     return JSONResponse(
-        # A fresh response would drop headers the route already set; keep
-        # the rate-limit headers so clients see them on errors too.
-        headers=getattr(request.state, "rate_limit_headers", None),
+        headers={**_carried_headers(request), **exc.headers},
         status_code=exc.status_code,
         content=error_body(exc.code, exc.public_message),
     )
+
+
+def _carried_headers(request: Request) -> dict[str, str]:
+    """
+    A fresh error response would drop headers the route already set; keep
+    the rate-limit and deprecation headers so clients see them on errors.
+    """
+    return {
+        **getattr(request.state, "rate_limit_headers", {}),
+        **getattr(request.state, "deprecation_headers", {}),
+    }
+
+
+HTTP_ERROR_CODES = {
+    401: "unauthorized",
+    403: "forbidden",
+    404: "not_found",
+    405: "method_not_allowed",
+    429: "rate_limited",
+}
 
 
 def register_exception_handlers(app: FastAPI) -> None:
@@ -127,6 +202,43 @@ def register_exception_handlers(app: FastAPI) -> None:
         else:
             logger.warning("%s: %s", exc.code, exc)
         return _app_error_response(exc, request)
+
+    @app.exception_handler(StarletteHTTPException)
+    async def handle_http_error(
+        request: Request, exc: StarletteHTTPException
+    ) -> JSONResponse:
+        code = HTTP_ERROR_CODES.get(exc.status_code, "http_error")
+        metrics.errors.add(1, {"code": code})
+        return JSONResponse(
+            status_code=exc.status_code,
+            headers={**_carried_headers(request), **(exc.headers or {})},
+            content=error_body(code, str(exc.detail)),
+        )
+
+    @app.exception_handler(RequestValidationError)
+    async def handle_validation_error(
+        request: Request, exc: RequestValidationError
+    ) -> JSONResponse:
+        metrics.errors.add(1, {"code": "invalid_request"})
+        errors = [
+            {
+                "loc": list(e.get("loc", ())),
+                "msg": e.get("msg", ""),
+                "type": e.get("type", ""),
+            }
+            for e in exc.errors()
+        ]
+        message = "; ".join(
+            f"{'.'.join(str(p) for p in e['loc'][1:]) or 'body'}: {e['msg']}"
+            for e in errors
+        )
+        return JSONResponse(
+            status_code=422,
+            headers=_carried_headers(request),
+            content=jsonable_encoder(
+                {**error_body("invalid_request", message), "errors": errors}
+            ),
+        )
 
     @app.exception_handler(DBAPIError)
     async def handle_db_error(request: Request, exc: DBAPIError) -> JSONResponse:

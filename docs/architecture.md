@@ -8,17 +8,23 @@ the history.
 ## Request path
 
 ```
-POST /api/query
+POST /api/v1/query
   │
   ├─ verify_api_key        api/deps.py         401 on a missing/unknown key
   ├─ rate_limited_client   api/deps.py         429 when the client's window is full
+  ├─ SecurityHeaders, RequestId, CORS, BodySizeLimit   core/http_hygiene.py, main.py
   ├─ get_db                api/deps.py         one session per request
+  ├─ audited(...)          services/audit.py   one audit row per request, however it ends
   └─ QueryPipeline.run     services/pipeline.py
-       ├─ query.scope         SchemaProvider       in-process, TTL'd (SCHEMA_CACHE_TTL_SECONDS)
-       ├─ query.cache_lookup  ResultCache          Redis; fails open
+       ├─ query.scope         SchemaProvider       in-process, TTL'd (SCHEMA_CACHE_TTL_SECONDS),
+       │                      AccessPolicy         narrowed to the client (ACCESS_POLICY_FILE)
+       ├─ query.cache_lookup  ResultCache          Redis; fails open; hits skip the budget
+       ├─ budget check        SpendBudget          daily token caps (before the first LLM call)
        ├─ query.generate_sql  LLMClient            structured output: sql, tables_used, assumptions
        ├─ query.validate      SQLGuard             AST guard; returns the SQL that will run
-       ├─ query.execute       QueryExecutor        READ ONLY transaction, row cap
+       ├─ query.execute       QueryExecutor        READ ONLY transaction, EXPLAIN cost gate, page-size cap
+       │    └─ rejected by the guard or failed in the database:
+       │       back to generate_sql with the error (SELF_CORRECTION_ATTEMPTS)
        └─ query.explain       LLMClient            skipped when the request sets explain=false
 ```
 
@@ -73,15 +79,88 @@ class AcmeProvider:
     def close(self) -> None: ...
 ```
 
+`POST /api/v1/query/next` takes a `next_cursor` instead: `QueryPipeline.page`
+verifies it (signature, expiry, client, scope fingerprint), re-checks the
+SQL it carries with the guard, and runs the next page as
+`SELECT * FROM (<canonical SQL>) AS aibi_page LIMIT n+1 OFFSET m`. There
+is no LLM call and no cache. Pages are consistent only when the query
+orders its rows, as most paged questions (top-N, lists) do.
+
+## Controls
+
+| Control | Where | Fails |
+|---|---|---|
+| Audit log | `services/audit.py`; separate engine, INSERT-only role | open: a failed write is logged and counted (`aibi.audit.failures`), and the request still succeeds |
+| Token budgets | `services/budget.py`; Redis counters per UTC day | closed when Redis is down, unless `RATE_LIMIT_FAIL_OPEN=true`; recording never fails a request |
+| Cost gate | `services/query_executor.py`; `EXPLAIN (FORMAT JSON)` in the READ ONLY transaction | closed: `422 query_too_expensive`, fed back to self-correction |
+| Cursors | `services/cursors.py`; HMAC-SHA256 | closed: `422 invalid_cursor` |
+| Client scope | `services/access_policy.py`; row filters via `apply_row_filters` | closed: the guard enforces the client's tables and columns; row filters wrap every table reference after the guard |
+
+A request's tokens are recorded even when it fails (they are spent), from
+the `RunRecord` the pipeline fills in as it goes. The audit row is
+written from the same record.
+
+## Per-client scoping
+
+`AccessPolicy.scope_for` narrows the global scope per client (cached per
+client and global fingerprint): tables, extra redactions, and row
+filters. The model sees the narrowed description, the guard checks the
+narrowed allowlist, and `apply_row_filters` then rewrites every reference
+to a filtered table in the checked SQL into
+`(SELECT * FROM t WHERE <filter>) AS <alias>`. That covers joins,
+subqueries, CTE bodies and set operations. Whether a name refers to a CTE
+or a table follows Postgres's scoping (`visible_cte_names`), so a CTE
+named like a table can't hide a read of the real one. The guard uses the
+same rule for its allowlist.
+
+Values sampled for the schema description are dropped for row-filtered
+tables (they were read across all rows). Views are not rewritten, so keep
+views over filtered tables out of that client's `tables`.
+
+## What the model sees
+
+The SQL prompt is built from untrusted-data blocks (`services/nl_to_sql.py`):
+
+| Block | From |
+|---|---|
+| `<schema>` | The query scope: `table(col TYPE, ...)` lines, each followed by `--` notes with the table comment, column comments, the values of low-cardinality text columns, and foreign keys to other in-scope tables |
+| `<glossary>`, `<examples>` | `SEMANTIC_CONTEXT_FILE` (loaded at startup; every example must pass the guard) |
+| `<previous_sql>`, `<error>` | Only on a self-correction retry: the failed query and the guard's message or the database's own error text |
+| `<question>` | The user's question, always last |
+
+Sample values are read on a short-lived read-only connection when the
+scope is (re)built, one `SELECT DISTINCT ... LIMIT n+1` per text column;
+a column that can't be read (privileges, timeout) is skipped. Database
+error text goes to the model on a retry but never to the client, which
+still gets the generic message.
+
+## Self-correction
+
+`QueryPipeline._answer` retries when the guard raises `UnsafeSQLError`
+or the database raises an error that maps to `query_failed` (an error in
+the query). It does not retry timeouts, outages or the database's
+read-only refusals: those are not the model's to fix, and a read-only
+refusal means the guard was bypassed. `aibi.query.corrections{outcome}`
+counts fixed and failed retries, and each query's log line records its
+`attempts`.
+
+## Measuring accuracy
+
+[`evals/`](../evals/README.md) scores golden questions on their results.
+CI runs it with recorded answers on every PR; the nightly workflow runs it
+against the real model. Compare runs with `--self-correction-attempts 0`
+or `--no-semantic-context` to see what each feature is worth.
+
 ## Caching
 
 | Cache | Where | Key | Invalidation |
 |---|---|---|---|
 | Query scope | in process | (one per process) | `SCHEMA_CACHE_TTL_SECONDS` (default 300 s) |
-| Responses | Redis | normalised question + scope fingerprint + SQL model + row cap | `CACHE_TTL_SECONDS` (default 300 s) |
+| Responses | Redis | normalised question + scope fingerprint + semantic-context fingerprint + SQL model + row cap | `CACHE_TTL_SECONDS` (default 300 s) |
 
 The scope fingerprint hashes everything that changes an answer (schema,
-visible columns and types, redactions), so a schema change produces new
+visible columns and types, redactions, comments, foreign keys, sampled
+values), so a schema change produces new
 keys rather than stale hits. A schema change reaches the prompt and the
 guard within one scope TTL.
 

@@ -77,7 +77,33 @@ def check_llm_configured(cfg: Settings) -> None:
     logger.warning("%s Allowed only because ENV=%s.", message, cfg.env)
 
 
+MIN_CURSOR_SECRET_LENGTH = 32
+
+
+def check_operational_settings(cfg: Settings) -> None:
+    """
+    Settings that work but degrade outside development: a per-process
+    cursor key breaks pagination across replicas and restarts, and no audit
+    log means no record of who asked what (audit FEAT-1, FEAT-4).
+    """
+    secret = cfg.cursor_secret.get_secret_value() if cfg.cursor_secret else None
+    if secret is not None and len(secret) < MIN_CURSOR_SECRET_LENGTH:
+        raise UnsafeConfigurationError(
+            f"CURSOR_SECRET must be at least {MIN_CURSOR_SECRET_LENGTH} characters."
+        )
+    if cfg.env == DEVELOPMENT_ENV:
+        return
+    if secret is None:
+        logger.warning(
+            "CURSOR_SECRET is not set: pagination cursors only work on the "
+            "replica that issued them, until it restarts."
+        )
+    if not cfg.audit_database_url:
+        logger.warning("AUDIT_DATABASE_URL is not set: queries are not audited.")
+
+
 def run_startup_checks(cfg: Settings) -> None:
     check_query_scope(cfg)
     check_api_keys(cfg)
     check_llm_configured(cfg)
+    check_operational_settings(cfg)

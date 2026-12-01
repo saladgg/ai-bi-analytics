@@ -48,7 +48,7 @@ This project demonstrates how to ship that capability **safely**: an LLM-backed 
         ┌──────────────┐
         │    Client    │
         └──────┬───────┘
-               │  POST /api/query  (x-api-key)
+               │  POST /api/v1/query  (x-api-key)
                ▼
         ┌──────────────┐    ┌──────────────────────────┐
         │   FastAPI    │───▶│ Rate limiter (Redis Lua) │
@@ -106,8 +106,25 @@ When the guard rejects the generated SQL, or the database fails it with an error
 ### Controls: audit log, budgets, pagination, cost gate
 - **Query audit log.** Every query that reaches the pipeline gets a row in `audit.query_log`, answered, cached or failed. The row records who asked, a hash of the question, the SQL that ran, the outcome code, rows, attempts, latency and tokens. It is written through a separate connection (`AUDIT_DATABASE_URL`) as a role that may only `INSERT`: the query role can't see the log, and the audit role can't read or change it. [`example/audit_role.sql`](example/audit_role.sql) creates both, and compose runs it on first start.
 - **Daily token budgets.** `CLIENT_DAILY_TOKEN_BUDGET` (with per-client overrides) and `GLOBAL_DAILY_TOKEN_BUDGET` cap LLM tokens per UTC day across all replicas (counters in Redis). Over budget the API returns `429 budget_exceeded` with `Retry-After` until midnight UTC. Cache hits and result pages cost nothing and are still served.
-- **Pagination.** `limit` sets the page size. A response with more rows carries a `next_cursor`; `POST /api/query/next` returns the following page without another LLM call. Cursors are signed (`CURSOR_SECRET`), expire, are bound to the client they were issued to, and are refused once the schema changes.
+- **Pagination.** `limit` sets the page size. A response with more rows carries a `next_cursor`; `POST /api/v1/query/next` returns the following page without another LLM call. Cursors are signed (`CURSOR_SECRET`), expire, are bound to the client they were issued to, and are refused once the schema changes.
 - **Cost gate.** With `MAX_QUERY_COST` or `MAX_QUERY_ROWS_ESTIMATE` set, the planner's estimate (`EXPLAIN`) is checked before a query runs, and an expensive query is refused (`422 query_too_expensive`) without touching data. The message names the estimate, so self-correction can try a narrower query. `statement_timeout` remains the backstop.
+
+### Per-client scoping
+`ACCESS_POLICY_FILE` ([example](example/access_policy.toml)) narrows each API client's scope within the global one:
+
+- which tables it may query;
+- extra redacted columns;
+- row filters, which can use columns the client can't see.
+
+A filter is applied by rewriting every reference to the table in the executed SQL into a filtered subquery: joins, subqueries, CTE bodies and set operations alike. The model is only shown the client's scope, and the guard enforces the same thing. Each client's scope has its own fingerprint, so cached answers and cursors never cross between clients with different access. For hard tenant isolation, mirror the filters with Postgres row-level security.
+
+### API hygiene
+- **Versioning:** endpoints live under `/api/v1`. The old `/api/query` paths still work, but answer with `Deprecation` and `Link` headers.
+- **Docs:** `/docs`, `/redoc` and `/openapi.json` are on in development only (`DOCS_ENABLED`).
+- **CORS:** off unless `CORS_ORIGINS` lists explicit origins.
+- **Security headers:** every response carries them (deny-all CSP, `nosniff`, `X-Frame-Options: DENY`, `no-referrer`), and API responses also carry `Cache-Control: no-store`. HSTS is opt-in (`HSTS_MAX_AGE`).
+- **Body size:** bodies over `MAX_REQUEST_BYTES` get `413`.
+- **Errors:** every error, including 401, 404, 429 and validation errors, has the same `{detail, code, request_id}` body, and OpenAPI documents it.
 
 ### Evaluation harness
 [`evals/`](evals/README.md) runs golden questions through the real pipeline against a seeded shop database and scores the returned rows, not the SQL text. CI runs it on every PR with recorded model answers (deterministic, must score 100%); a nightly workflow runs it against the real model. `--self-correction-attempts 0` and `--no-semantic-context` measure what those features are worth.
@@ -172,7 +189,7 @@ ai-bi-analytics/
 │   ├── api/
 │   │   ├── deps.py               # Dependencies: settings, clients, auth, rate limit, pipeline
 │   │   └── routes/
-│   │       ├── query.py          # POST /api/query
+│   │       ├── query.py          # POST /api/v1/query
 │   │       └── health.py         # /api/health/live, /api/health/ready
 │   ├── core/
 │   │   ├── config.py             # Settings: every tunable, one place
@@ -182,6 +199,7 @@ ai-bi-analytics/
 │   │   ├── rate_limiter.py       # Redis sliding-window limiter
 │   │   ├── redis_client.py
 │   │   ├── security.py           # API-key store
+│   │   ├── http_hygiene.py       # Security headers, body size limit
 │   │   ├── startup_checks.py     # Refuse unsafe production config
 │   │   ├── telemetry.py          # OTLP setup
 │   │   └── lua/sliding_window_rate_limit.lua
@@ -201,7 +219,8 @@ ai-bi-analytics/
 │   │   ├── cache.py              # Redis response cache
 │   │   ├── audit.py              # Query audit log (INSERT-only role)
 │   │   ├── budget.py             # Daily token budgets
-│   │   └── cursors.py            # Signed pagination cursors
+│   │   ├── cursors.py            # Signed pagination cursors
+│   │   └── access_policy.py      # Per-client tables, redactions, row filters
 │   ├── resources.py              # Engine, Redis and LLM clients, built in lifespan
 │   └── main.py                   # FastAPI app factory
 │
@@ -210,6 +229,7 @@ ai-bi-analytics/
 ├── example/
 │   ├── readonly_role.sql         # Least-privilege role the API connects as
 │   ├── audit_role.sql            # Audit schema + INSERT-only writer role
+│   ├── access_policy.toml        # Example per-client access policy
 │   ├── initdb/                   # Compose Postgres first-start hook
 │   ├── db_user_setup.py          # Owner + read-only roles on host Postgres
 │   └── gen_test_table_data.py    # Seed sample data (owner role)
@@ -334,6 +354,11 @@ Settings load from the environment (or `.env`) via [`core/config.py`](ai_bi_anal
 | `CURSOR_SECRET` / `CURSOR_TTL_SECONDS` | random per process / `900` | Signs pagination cursors. Set it (32+ chars, the same on every replica) or cursors only work on the replica that issued them |
 | `CLIENT_DAILY_TOKEN_BUDGET` / `CLIENT_TOKEN_BUDGETS` | `0` / empty | LLM tokens per client per UTC day (`0` = unlimited); overrides as `client_id:tokens,...` |
 | `GLOBAL_DAILY_TOKEN_BUDGET` | `0` | LLM tokens per UTC day across all clients (`0` = unlimited) |
+| `ACCESS_POLICY_FILE` | — | Per-client tables, redactions and row filters (TOML; [example](example/access_policy.toml)) |
+| `DOCS_ENABLED` | on in development only | Serve `/docs`, `/redoc` and `/openapi.json` |
+| `CORS_ORIGINS` | empty | Browser origins allowed to call the API (explicit `http(s)://` origins; no wildcard) |
+| `MAX_REQUEST_BYTES` | `65536` | Larger request bodies get `413` |
+| `HSTS_MAX_AGE` | `0` | `Strict-Transport-Security` max-age; `0` sends none |
 | `AUDIT_DATABASE_URL` / `AUDIT_SCHEMA` | — / `audit` | INSERT-only connection for the query audit log (see [`example/audit_role.sql`](example/audit_role.sql)); unset disables it |
 | `RATE_LIMIT_REQUESTS` | `5` | Requests per client per window |
 | `RATE_LIMIT_WINDOW_SECONDS` | `60` | Sliding-window length |
@@ -356,7 +381,7 @@ Settings load from the environment (or `.env`) via [`core/config.py`](ai_bi_anal
 
 ## API usage
 
-`/api/query` requires an `x-api-key` header holding a client key (see [API-key auth](#api-key-auth)); the `/api/health` endpoints are open.
+Query endpoints live under `/api/v1` (the unversioned `/api/query` paths still work, marked deprecated). They require an `x-api-key` header holding a client key (see [API-key auth](#api-key-auth)); the `/api/health` endpoints are open.
 
 ### Health
 
@@ -374,7 +399,7 @@ Postgres and Redis connections have short connect timeouts, so an unreachable de
 ### Query
 
 ```http
-POST /api/query
+POST /api/v1/query
 Content-Type: application/json
 x-api-key: <your key>
 
@@ -408,7 +433,7 @@ Response:
 When more rows exist than the page holds, `truncated` is `true` and `next_cursor` is set. Fetch the next page with it; no LLM call is made, and the rate limit applies:
 
 ```http
-POST /api/query/next
+POST /api/v1/query/next
 Content-Type: application/json
 x-api-key: <your key>
 
@@ -419,11 +444,11 @@ The page response has the same shape, with its own `next_cursor` (`null` on the 
 
 `sql` is the guard's canonical form of the generated query, which is exactly what was executed. `assumptions` lists how the model read anything ambiguous in the question (empty when nothing was). Results are capped at `MAX_RESULT_ROWS`: a query without a smaller `LIMIT` gets `LIMIT MAX_RESULT_ROWS + 1`, and `truncated: true` means more rows existed than were returned.
 
-Errors return `{"detail", "code", "request_id"}`: `422` for a rejected, failed or too expensive query, an invalid question or an invalid cursor, `429` when the rate limit or a daily token budget (`budget_exceeded`, with `Retry-After`) is reached, `502` if the LLM is unavailable, `503` if Postgres or Redis is unavailable, and `504` if a query timed out. Every response carries an `X-Request-ID` header (one you send is reused if it's safe), and the same id appears in the server logs.
+Every error returns `{"detail", "code", "request_id"}` (validation errors add a per-field `errors` list): `422` for a rejected, failed or too expensive query, an invalid question or an invalid cursor, `401` without a valid key, `413` for an oversized body, `429` when the rate limit (`rate_limited`) or a daily token budget (`budget_exceeded`, with `Retry-After`) is reached, `502` if the LLM is unavailable, `503` if Postgres or Redis is unavailable, and `504` if a query timed out. Every response carries an `X-Request-ID` header (one you send is reused if it's safe), and the same id appears in the server logs.
 
-Every `/api/query` response carries `X-RateLimit-Limit` and `X-RateLimit-Remaining`. Over the limit, the API returns **429** with `Retry-After`.
+Every `/api/v1/query` response carries `X-RateLimit-Limit` and `X-RateLimit-Remaining`. Over the limit, the API returns **429** with `Retry-After`.
 
-Interactive docs are served at `/docs` (Swagger) and `/redoc` once the API is running.
+Interactive docs are served at `/docs` (Swagger) and `/redoc` in development (or with `DOCS_ENABLED=true`).
 
 ---
 
@@ -512,7 +537,9 @@ Planned work lives in [`docs/todos/`](docs/todos/README.md) as audit findings pa
 
 - **Phase 4b:** a query audit log written by an INSERT-only role, daily token budgets, cursor pagination, and an EXPLAIN cost gate.
 
-Next: Phase 5 (API hygiene, per-client scoping).
+- **Phase 5:** versioned API with one error shape, security headers, CORS and body limits, and per-client scoping with row filters.
+
+The audit backlog is complete. A post-audit finding, the SQL guard resolving CTE names too loosely, is fixed in the same release.
 
 ---
 

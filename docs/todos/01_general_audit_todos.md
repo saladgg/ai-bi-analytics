@@ -19,17 +19,21 @@ unless a dependency is noted.
 > - FEAT-3: comments, foreign keys and low-cardinality values in the
 >   schema text, plus an optional glossary and examples file.
 >
-> Phase 4b (controls) is on `feat/phase4b-controls`, stacked on 4a:
-> - FEAT-1: a query audit log in its own schema, written by an INSERT-only
->   role;
-> - FEAT-9: per-client and global daily token budgets;
-> - FEAT-4: signed cursor pagination with no LLM call per page;
-> - FEAT-5: an EXPLAIN cost gate.
+> Phases 4 and 5 ship together on `feat/phase5-platform`, as separate
+> commits in one PR (by decision):
+> - **4a:** FEAT-8, FEAT-2, FEAT-3 (accuracy);
+> - **4b:** FEAT-1, FEAT-9, FEAT-4, FEAT-5 (controls);
+> - **5:** FEAT-6 (API hygiene), FEAT-7 (per-client scoping).
 >
+> Also in that PR, a post-audit security fix: the SQL guard treated any
+> table named like *some* CTE as that CTE. With Postgres's scoping,
+> `WITH t AS (SELECT * FROM t) ...` reads the real `t`, so a
+> non-allowlisted table was reachable (SEC-7 bypass, verified on
+> Postgres 18). CTE references now resolve with Postgres's rules.
+>
+> **The backlog is complete.**
 > **Open decisions:** the broken v1.0.0 release assets (PKG-1) and
 > bumping uv in both repos (OPS-4).
-> **Next:** Phase 5: FEAT-6 (API hygiene) and FEAT-7 (per-client
-> scoping).
 
 ---
 
@@ -512,14 +516,45 @@ Postgres 18, at 100% line and branch coverage.
   - [x] *Deviation:* off by default; costs are specific to each database,
     so the right caps come from calibrating against its own queries.
 
-## Phase 5 — Platform hygiene and multi-client 🟢
+## Phase 5 — Platform hygiene and multi-client 🟢 ✅
 
-- [ ] **FEAT-6 — API hygiene:** `/api/v1` prefix, `/docs` off or protected
-  in prod, explicit CORS, security headers, a request body size limit,
-  error schemas in OpenAPI.
-- [ ] **FEAT-7 — Per-client scoping / RBAC:** client → allowed
-  tables/schemas/row filters; cache keys scoped per client (depends on
-  SEC-8 identity and SEC-7 allowlists).
+- [x] **FEAT-6 — API hygiene.** — *feat(api): versioned /api/v1, …*
+  - [x] **Versioning:** `/api/v1/query` and `/api/v1/query/next`. The
+    `/api` paths still work, but are out of the schema and answer with
+    `Deprecation` + `Link`, on errors too. Health stays unversioned.
+  - [x] **Docs:** `/docs`, `/redoc` and `/openapi.json` are on in
+    development only (`DOCS_ENABLED`).
+  - [x] **CORS:** off unless `CORS_ORIGINS` lists explicit http(s)
+    origins (wildcards refused). No credentials.
+  - [x] **Security headers:**
+    - nosniff, `X-Frame-Options: DENY`, no-referrer, and a deny-all CSP
+      (except the docs);
+    - `Cache-Control: no-store` on `/api`;
+    - opt-in HSTS;
+    - outermost, so the JSON 500 carries them too.
+  - [x] **Body size:** `MAX_REQUEST_BYTES` returns 413 from
+    Content-Length, or mid-stream for chunked bodies. The limit signal is a
+    BaseException because FastAPI turns Exceptions raised while reading
+    the body into a 400.
+  - [x] **One error shape everywhere** (`detail`, `code`,
+    `request_id`): HTTP errors get stable codes (`unauthorized`,
+    `rate_limited`, …), validation errors get `invalid_request` plus
+    `errors`, and `ErrorResponse` is documented in OpenAPI.
+- [x] **FEAT-7 — Per-client scoping.** — *feat(access): …*
+  - [x] **Policy file:** `ACCESS_POLICY_FILE` (TOML;
+    `example/access_policy.toml`) sets per-client and `[default]` tables,
+    extra redactions and row filters. Filters must be plain conditions (no
+    subqueries, tables, aggregates or windows) and pass the guard, and
+    they're validated at startup.
+  - [x] **Narrowing:** the client's scope (cached) drives the prompt, the
+    guard, the cache key and the cursor fingerprint. Sampled values are
+    dropped for filtered tables, and FKs and comments are pruned.
+  - [x] **Row filters:** every table reference in the checked SQL is
+    rewritten to a filtered subquery, with CTE scoping per Postgres. Pages
+    are filtered too. Proven on Postgres, including a shadowing CTE and a
+    self-join.
+  - [x] *Deviation:* views over filtered tables are not rewritten; the
+    docs say to keep them out of that client's tables, or use RLS.
 
 ---
 

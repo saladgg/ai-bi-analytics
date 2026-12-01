@@ -8,14 +8,16 @@ the history.
 ## Request path
 
 ```
-POST /api/query
+POST /api/v1/query
   │
   ├─ verify_api_key        api/deps.py         401 on a missing/unknown key
   ├─ rate_limited_client   api/deps.py         429 when the client's window is full
+  ├─ SecurityHeaders, RequestId, CORS, BodySizeLimit   core/http_hygiene.py, main.py
   ├─ get_db                api/deps.py         one session per request
   ├─ audited(...)          services/audit.py   one audit row per request, however it ends
   └─ QueryPipeline.run     services/pipeline.py
-       ├─ query.scope         SchemaProvider       in-process, TTL'd (SCHEMA_CACHE_TTL_SECONDS)
+       ├─ query.scope         SchemaProvider       in-process, TTL'd (SCHEMA_CACHE_TTL_SECONDS),
+       │                      AccessPolicy         narrowed to the client (ACCESS_POLICY_FILE)
        ├─ query.cache_lookup  ResultCache          Redis; fails open; hits skip the budget
        ├─ budget check        SpendBudget          daily token caps (before the first LLM call)
        ├─ query.generate_sql  LLMClient            structured output: sql, tables_used, assumptions
@@ -77,7 +79,7 @@ class AcmeProvider:
     def close(self) -> None: ...
 ```
 
-`POST /api/query/next` takes a `next_cursor` instead: `QueryPipeline.page`
+`POST /api/v1/query/next` takes a `next_cursor` instead: `QueryPipeline.page`
 verifies it (signature, expiry, client, scope fingerprint), re-checks the
 SQL it carries with the guard, and runs the next page as
 `SELECT * FROM (<canonical SQL>) AS aibi_page LIMIT n+1 OFFSET m`. There
@@ -92,10 +94,28 @@ orders its rows, as most paged questions (top-N, lists) do.
 | Token budgets | `services/budget.py`; Redis counters per UTC day | closed when Redis is down, unless `RATE_LIMIT_FAIL_OPEN=true`; recording never fails a request |
 | Cost gate | `services/query_executor.py`; `EXPLAIN (FORMAT JSON)` in the READ ONLY transaction | closed: `422 query_too_expensive`, fed back to self-correction |
 | Cursors | `services/cursors.py`; HMAC-SHA256 | closed: `422 invalid_cursor` |
+| Client scope | `services/access_policy.py`; row filters via `apply_row_filters` | closed: the guard enforces the client's tables and columns; row filters wrap every table reference after the guard |
 
 A request's tokens are recorded even when it fails (they are spent), from
 the `RunRecord` the pipeline fills in as it goes. The audit row is
 written from the same record.
+
+## Per-client scoping
+
+`AccessPolicy.scope_for` narrows the global scope per client (cached per
+client and global fingerprint): tables, extra redactions, and row
+filters. The model sees the narrowed description, the guard checks the
+narrowed allowlist, and `apply_row_filters` then rewrites every reference
+to a filtered table in the checked SQL into
+`(SELECT * FROM t WHERE <filter>) AS <alias>`. That covers joins,
+subqueries, CTE bodies and set operations. Whether a name refers to a CTE
+or a table follows Postgres's scoping (`visible_cte_names`), so a CTE
+named like a table can't hide a read of the real one. The guard uses the
+same rule for its allowlist.
+
+Values sampled for the schema description are dropped for row-filtered
+tables (they were read across all rows). Views are not rewritten, so keep
+views over filtered tables out of that client's `tables`.
 
 ## What the model sees
 
